@@ -31,7 +31,7 @@
 
 ## 새 버전 배포 (자동)
 
-1. `app/src-tauri/tauri.conf.json`과 `app/src-tauri/Cargo.toml`의 version을 올린다 (예: 0.2.0 → 0.2.1).
+1. `app/src-tauri/tauri.conf.json`과 `app/src-tauri/Cargo.toml`의 version을 올리고, `CHANGELOG.md` 맨 위에 그 버전의 바뀐 내용을 적는다.
 2. main에 올린다.
 3. Actions가 알아서 태그 `v0.2.1`을 만들고 Windows·Mac 설치 파일과 `latest.json`을 Releases에 올린다 (약 15분).
 4. 사내 PC의 SID Share가 6시간 안에 새 버전 알림을 띄운다.

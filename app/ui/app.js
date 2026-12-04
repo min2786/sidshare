@@ -115,6 +115,13 @@ function render() {
     $('ver-banner-btn').textContent = state.update.version ? `v${state.update.version}으로 업데이트` : '새 버전 받기';
   }
 
+  // 트레이 메뉴 "업데이트 확인" 등에서 화면 열기 요청
+  if (state.open_view) {
+    const ov = state.open_view;
+    setTimeout(() => { go('about'); if (ov === 'about-check') checkNow(); }, 0);
+  }
+  if (view === 'about') renderAbout();
+
   // 업데이트 배지·로그 오류 배지
   const u = state.update;
   $('upd-badge').hidden = !u.version;
@@ -536,9 +543,10 @@ T.webview.getCurrentWebview().onDragDropEvent(async (ev) => {
 let view = 'main';
 function go(v) {
   view = v;
-  for (const id of ['main', 'logs', 'net']) $('view-' + id).hidden = id !== v;
+  for (const id of ['main', 'logs', 'net', 'about']) $('view-' + id).hidden = id !== v;
   if (v === 'logs') loadLogs();
   if (v === 'net') loadNet();
+  if (v === 'about') { renderAbout(); loadNotes(); }
 }
 document.addEventListener('click', (e) => {
   const b = e.target.closest('[data-go]'); if (!b) return;
@@ -709,6 +717,9 @@ async function startUpdate() {
   try { await invoke('install_update'); } catch (e) { toast(String(e)); }
   refresh();
 }
+function cleanNotes(t) {
+  return String(t || '').replace(/\r/g, '').split(/\n?## 설치/)[0].replace(/^## 바뀐 내용\s*/, '').replace(/^[-*] /gm, '· ').trim();
+}
 function renderUpdate() {
   const u = state?.update;
   if (!u) return;
@@ -723,7 +734,7 @@ function renderUpdate() {
     body = `<div class="muted sm">현재 v${esc(state.me.version)} → <b class="num" style="color:var(--ink)">v${esc(u.version || '')}</b></div>
       <h2>${u.stage === 'error' ? '업데이트를 마치지 못했어요' : '새 버전이 준비됐어요'}</h2>
       ${u.stage === 'error' ? `<div class="box" style="margin-top:12px"><div class="box-text st-err">${esc(u.error)}</div></div>` : ''}
-      ${u.notes ? `<div class="upd-notes">${esc(u.notes)}</div>` : ''}
+      ${cleanNotes(u.notes) ? `<div class="upd-notes">${esc(cleanNotes(u.notes))}</div>` : ''}
       ${active ? `<div class="box" style="margin-top:12px"><div class="box-text">진행 중인 보내기 <b>${active}건</b>은 업데이트 후 끊긴 지점부터 자동으로 이어져요. 받는 중인 전송도 상대가 다시 보내면 이어서 받아요.</div></div>` : ''}`;
     actions = `<button class="btn ghost lg" id="upd-later">나중에</button><button class="btn dark lg wide" id="upd-go">${u.stage === 'error' ? '다시 시도' : '지금 업데이트'}</button>`;
   } else if (u.stage === 'downloading') {
@@ -743,6 +754,99 @@ function renderUpdate() {
   $('upd-actions').hidden = !actions;
   const later = $('upd-later'); if (later) later.onclick = () => { updOpen = false; renderUpdate(); };
   const goBtn = $('upd-go'); if (goBtn) goBtn.onclick = startUpdate;
+}
+
+// ───────── 버전 정보 · 업데이트 ─────────
+let checking = false;
+let checkError = '';
+let notesCache = null;
+const MODES = [
+  ['notify', '자동으로 확인하고 알려주기 (추천)', '6시간마다 새 버전을 확인해서 알림을 띄워요. 설치는 버튼을 눌렀을 때만 해요.'],
+  ['auto_idle', '자동으로 확인하고 쉴 때 설치', '전송이 없을 때 알아서 설치하고 다시 켜요. 진행 중인 전송은 끝난 뒤에 설치해요.'],
+  ['manual', '직접 확인할 때만', '자동으로 확인하지 않아요. 이 화면의 "지금 확인"이나 트레이 메뉴로만 확인해요.'],
+];
+const OSNAME = { windows: 'Windows', macos: 'macOS', linux: 'Linux' };
+function renderAbout() {
+  if (!state) return;
+  const u = state.update;
+  $('ab-ver').textContent = 'v' + state.me.version;
+  $('ab-sub').textContent = `${OSNAME[state.me.os] || state.me.os}${state.installed_on ? ' · 이 버전 설치일 ' + state.installed_on : ''}`;
+  const st = $('ab-status');
+  st.classList.toggle('avail', !!u.version && !checking);
+  st.classList.toggle('err', !!checkError && !checking && !u.version);
+  if (checking) {
+    $('ab-icon').innerHTML = '<span class="spin"></span>';
+    $('ab-title').textContent = '새 버전을 확인하는 중…';
+    $('ab-text').textContent = 'GitHub Releases에 연결 중';
+  } else if (u.version) {
+    $('ab-icon').innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>';
+    $('ab-title').textContent = `새 버전 v${u.version}가 있어요`;
+    $('ab-text').textContent = '진행 중인 전송은 업데이트 후 끊긴 지점부터 이어져요';
+  } else if (checkError) {
+    $('ab-icon').innerHTML = '!';
+    $('ab-title').textContent = '확인하지 못했어요';
+    $('ab-text').textContent = '인터넷 연결을 확인하세요 · ' + checkError;
+  } else {
+    $('ab-icon').innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg>';
+    $('ab-title').textContent = '최신 버전이에요';
+    $('ab-text').textContent = '새 버전이 나오면 알려드려요';
+  }
+  $('ab-update').hidden = !u.version || checking;
+  $('ab-update').textContent = u.version ? `v${u.version}로 업데이트` : '';
+  $('ab-check').hidden = !!u.version && !checking;
+  $('ab-check').disabled = checking;
+  $('ab-modes').innerHTML = MODES.map(([id, t, d]) => `<button class="mode ${state.update_mode === id ? 'on' : ''}" data-mode="${id}"><span class="radio"></span><span class="grow"><span class="mode-title">${t}</span><span class="mode-desc">${d}</span></span></button>`).join('');
+  $('ab-last').textContent = checking ? '확인 중' : state.last_checked ? `마지막 확인: ${state.last_checked}` : '아직 확인한 적 없어요';
+  renderNotes();
+}
+async function checkNow() {
+  if (checking) return;
+  checking = true; checkError = ''; renderAbout();
+  try { await invoke('check_update'); } catch (e) { checkError = String(e); }
+  checking = false;
+  await refresh();
+  renderAbout();
+}
+$('ab-check').onclick = checkNow;
+$('ab-update').onclick = () => startUpdate();
+$('ab-installer').onclick = () => invoke('open_installer');
+$('ab-all').onclick = () => invoke('open_all_releases');
+$('ab-modes').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-mode]'); if (!b) return;
+  await invoke('set_update_mode', { mode: b.dataset.mode });
+  await refresh(); renderAbout();
+});
+// 바뀐 내용: 저장소의 CHANGELOG.md (## 버전 (날짜) 단위)
+async function loadNotes() {
+  if (notesCache && notesCache.length) return;
+  try {
+    const r = await fetch('https://raw.githubusercontent.com/min2786/sidshare/main/CHANGELOG.md', { cache: 'no-store' });
+    if (!r.ok) throw new Error(r.status);
+    const md = (await r.text()).replace(/\r/g, '');
+    notesCache = md.split(/\n## /).slice(1).map((sec) => {
+      const [head, ...rest] = sec.split('\n');
+      const m = head.match(/^v?([\d.]+)\s*(?:\(([^)]*)\))?/);
+      return m ? { ver: m[1], date: m[2] || '', text: rest.join('\n').trim() } : null;
+    }).filter(Boolean).slice(0, 10);
+  } catch (e) { notesCache = []; }
+  renderNotes();
+}
+function renderNotes() {
+  const box = $('ab-notes'); if (!box) return;
+  if (!notesCache) { box.innerHTML = '<div class="muted sm">불러오는 중…</div>'; return; }
+  if (!notesCache.length) { box.innerHTML = '<div class="muted sm">인터넷에 연결되면 버전별로 바뀐 내용이 보여요.</div>'; return; }
+  const cur = state?.me.version;
+  box.innerHTML = notesCache.map((nn) => {
+    const tag = nn.ver === cur ? '<span class="note-tag cur">지금 버전</span>' : versionGt(nn.ver, cur) ? '<span class="note-tag new">새 버전</span>' : '<span class="note-tag">이전</span>';
+    const text = nn.text ? nn.text.replace(/^[-*] /gm, '· ') : '바뀐 내용 기록 없음';
+    return `<div class="note"><div class="note-head"><span class="num note-ver">v${esc(nn.ver)}</span>${tag}<span class="grow"></span><span class="muted xs">${esc(nn.date)}</span></div><div class="note-text">${esc(text)}</div></div>`;
+  }).join('');
+}
+function versionGt(a, b) {
+  const p = (v) => String(v || '').split('.').map((x) => parseInt(x, 10) || 0);
+  const x = p(a), y = p(b);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); }
+  return false;
 }
 
 loop();

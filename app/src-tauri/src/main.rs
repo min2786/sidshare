@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, oneshot};
 
 // ───────────────────────── 설정 ─────────────────────────
 
-#[derive(Serialize, Deserialize, Default, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 struct Config {
     id: String,
     name: String,
@@ -34,6 +34,35 @@ struct Config {
     /// 기기 찾기에 쓸 네트워크 IP (없으면 자동)
     #[serde(default)]
     iface: Option<String>,
+    /// notify: 자동 확인 후 알림 / auto_idle: 쉴 때 자동 설치 / manual: 직접 확인할 때만
+    #[serde(default = "default_update_mode")]
+    update_mode: String,
+    /// 마지막으로 업데이트를 확인한 시각
+    #[serde(default)]
+    last_checked: Option<String>,
+    /// 지금 버전을 처음 실행한 날 (설치일로 표시)
+    #[serde(default)]
+    version_since: Option<(String, String)>,
+}
+
+fn default_update_mode() -> String {
+    "notify".into()
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            recent_dirs: Vec::new(),
+            remember: HashMap::new(),
+            manual_peers: Vec::new(),
+            iface: None,
+            update_mode: default_update_mode(),
+            last_checked: None,
+            version_since: None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -160,6 +189,11 @@ struct Snapshot {
     newest_peer: Option<String>,
     /// 이 PC가 옛 버전이라 막힌 적이 있으면 상대 버전
     blocked_by_old: Option<String>,
+    update_mode: String,
+    last_checked: Option<String>,
+    installed_on: Option<String>,
+    /// 화면을 이 페이지로 열기 (트레이 메뉴 등에서 요청)
+    open_view: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -191,6 +225,7 @@ struct Inner {
     discovery_error: Option<String>,
     update: UpdateView,
     blocked_by_old: Option<String>,
+    open_view: Option<String>,
 }
 
 struct AppState {
@@ -528,6 +563,10 @@ fn get_state(st: State<Arc<AppState>>) -> Snapshot {
         update: g.update.clone(),
         newest_peer,
         blocked_by_old: g.blocked_by_old.clone(),
+        update_mode: g.cfg.update_mode.clone(),
+        last_checked: g.cfg.last_checked.clone(),
+        installed_on: g.cfg.version_since.as_ref().filter(|(v, _)| v == env!("CARGO_PKG_VERSION")).map(|(_, d)| d.clone()),
+        open_view: g.open_view.take(),
     }
 }
 
@@ -693,6 +732,47 @@ fn respond(app: AppHandle, id: String, dir: Option<String>, remember: bool, skip
 #[tauri::command]
 fn reveal(app: AppHandle, path: String) {
     let _ = app.opener().reveal_item_in_dir(&path).or_else(|_| app.opener().open_path(&path, None::<&str>));
+}
+
+#[tauri::command]
+fn set_update_mode(app: AppHandle, mode: String) -> Result<(), String> {
+    if !matches!(mode.as_str(), "notify" | "auto_idle" | "manual") {
+        return Err("알 수 없는 방식".into());
+    }
+    let st = app_state(&app);
+    let cfg = {
+        let mut g = st.inner.lock().unwrap();
+        g.cfg.update_mode = mode.clone();
+        g.cfg.clone()
+    };
+    st.log.info("I-UPD-020", format!("업데이트 방식 변경 · {mode}"));
+    st.save_cfg(&cfg);
+    Ok(())
+}
+
+/// 이 PC에 맞는 최신 설치 파일 받기 (버전을 알면 파일로 바로, 아니면 릴리스 페이지)
+#[tauri::command]
+fn open_installer(app: AppHandle) {
+    let ver = app_state(&app).inner.lock().unwrap().update.version.clone();
+    let url = match ver {
+        Some(v) => {
+            let file = if cfg!(target_os = "windows") {
+                format!("SID.Share_{v}_x64-setup.exe")
+            } else if cfg!(target_arch = "aarch64") {
+                format!("SID.Share_{v}_aarch64.dmg")
+            } else {
+                format!("SID.Share_{v}_x64.dmg")
+            };
+            format!("https://github.com/min2786/sidshare/releases/download/v{v}/{file}")
+        }
+        None => "https://github.com/min2786/sidshare/releases/latest".into(),
+    };
+    let _ = app.opener().open_url(url, None::<&str>);
+}
+
+#[tauri::command]
+fn open_all_releases(app: AppHandle) {
+    let _ = app.opener().open_url("https://github.com/min2786/sidshare/releases", None::<&str>);
 }
 
 #[tauri::command]
@@ -868,6 +948,15 @@ fn restart_app(app: AppHandle) {
 async fn check_update_inner(app: &AppHandle, notify_user: bool) -> Result<Option<String>, String> {
     let st = app_state(app);
     let up = app.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| e.to_string())?;
+    let cfg = {
+        let mut g = st.inner.lock().unwrap();
+        g.cfg.last_checked = Some(chrono::Local::now().format("%Y-%m-%d %H:%M").to_string());
+        if up.is_none() {
+            g.update.version = None;
+        }
+        g.cfg.clone()
+    };
+    st.save_cfg(&cfg);
     let Some(up) = up else { return Ok(None) };
     let first = {
         let mut g = st.inner.lock().unwrap();
@@ -1122,6 +1211,9 @@ fn main() {
             if cfg.name.is_empty() {
                 cfg.name = sidshare_core::this_device_name();
             }
+            if cfg.version_since.as_ref().map(|(v, _)| v.as_str()) != Some(env!("CARGO_PKG_VERSION")) {
+                cfg.version_since = Some((env!("CARGO_PKG_VERSION").into(), chrono::Local::now().format("%Y-%m-%d").to_string()));
+            }
             log.info("I-APP-001", format!("SID Share v{} 시작 · {} · {}", env!("CARGO_PKG_VERSION"), cfg.name, sidshare_core::this_os()));
 
             let iface = cfg.iface.as_deref().and_then(|s| s.parse::<Ipv4Addr>().ok()).unwrap_or(Ipv4Addr::UNSPECIFIED);
@@ -1146,6 +1238,7 @@ fn main() {
                     discovery_error: disc_err,
                     update: UpdateView { stage: "idle".into(), ..Default::default() },
                     blocked_by_old: None,
+                    open_view: None,
                 }),
                 dir: dir.clone(),
                 peers,
@@ -1192,9 +1285,27 @@ fn main() {
                         st4.log.info("I-NET-001", format!("주변 기기 {n}대"));
                         last_peers = n;
                     }
-                    if tick % (6 * 60 * 4) == 0 {
-                        if let Err(e) = check_update_inner(&h4, true).await {
+                    let mode = st4.inner.lock().unwrap().cfg.update_mode.clone();
+                    if mode != "manual" && tick % (6 * 60 * 4) == 0 {
+                        if let Err(e) = check_update_inner(&h4, mode == "notify").await {
                             st4.log.warn("W-UPD-001", "업데이트 확인 실패", e);
+                        }
+                    }
+                    // 쉴 때 자동 설치: 새 버전이 있고 진행 중인 전송·요청이 없을 때
+                    if mode == "auto_idle" {
+                        let ready = {
+                            let g = st4.inner.lock().unwrap();
+                            let idle = !g.jobs.iter().any(|j| matches!(j.state, "running" | "connecting" | "retrying" | "asking" | "interrupted")) && g.requests.is_empty();
+                            idle && g.update.version.is_some() && matches!(g.update.stage.as_str(), "idle" | "")
+                        };
+                        if ready {
+                            let v = st4.inner.lock().unwrap().update.version.clone().unwrap_or_default();
+                            st4.log.info("I-UPD-021", format!("쉬는 중 · v{v} 자동 설치"));
+                            notify(&h4, "SID Share를 업데이트해요", &format!("v{v} 설치 후 다시 시작해요"));
+                            let h5 = h4.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = install_update(h5).await;
+                            });
                         }
                     }
                     tick += 1;
@@ -1221,17 +1332,11 @@ fn main() {
                 .on_menu_event(|app, e| match e.id.as_ref() {
                     "open" => show_main(app),
                     "check_update" => {
-                        let app = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            match check_update_inner(&app, false).await {
-                                Ok(Some(v)) => {
-                                    notify(&app, "SID Share 새 버전이 있어요", &format!("v{v} · 창을 열어 업데이트 버튼을 누르세요"));
-                                    show_main(&app);
-                                }
-                                Ok(None) => notify(&app, "최신 버전이에요", &format!("SID Share v{}", env!("CARGO_PKG_VERSION"))),
-                                Err(e) => notify(&app, "업데이트를 확인하지 못했어요", &format!("인터넷 연결을 확인하세요 · {e}")),
-                            }
-                        });
+                        // 버전 정보 화면을 열고 바로 확인
+                        if let Some(st) = app.try_state::<Arc<AppState>>() {
+                            st.inner.lock().unwrap().open_view = Some("about-check".into());
+                        }
+                        show_main(app);
                     }
                     "quit" => {
                         if let Some(st) = app.try_state::<Arc<AppState>>() {
@@ -1293,7 +1398,7 @@ fn main() {
             get_state, send_paths, send_paths_multi, path_summary, pause_job, resume_job, remove_job, respond, reveal, set_name, add_manual_peer, remove_manual_peer, free_space,
             get_logs, open_log_dir, export_logs, send_logs,
             net_check, fix_firewall, set_iface, probe, restart_app,
-            check_update, install_update, open_releases
+            check_update, install_update, open_releases, set_update_mode, open_installer, open_all_releases
         ])
         .run(tauri::generate_context!())
         .expect("SID Share 실행 실패");

@@ -27,6 +27,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       release: ${{ steps.v.outputs.release }}
+      notes: ${{ steps.v.outputs.notes }}
     steps:
       - uses: actions/checkout@v4
       - id: v
@@ -35,6 +36,22 @@ jobs:
         run: |
           VERSION=$(python3 -c "import json;print(json.load(open('app/src-tauri/tauri.conf.json'))['version'])")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          # CHANGELOG.md에서 이 버전의 바뀐 내용 꺼내기
+          NOTES=$(python3 - "$VERSION" <<'PY'
+          import re, sys
+          v = sys.argv[1]
+          md = open('CHANGELOG.md', encoding='utf-8').read()
+          for sec in md.split('\n## ')[1:]:
+              head, _, body = sec.partition('\n')
+              if re.match(r'v?' + re.escape(v) + r'\b', head.strip()):
+                  print(body.strip()); break
+          PY
+          )
+          {
+            echo "notes<<SIDSHARE_EOF"
+            echo "${NOTES:-- 자잘한 개선}"
+            echo "SIDSHARE_EOF"
+          } >> "$GITHUB_OUTPUT"
           ASSETS=$(gh api "repos/${{ github.repository }}/releases/tags/v$VERSION" -q '.assets | length' 2>/dev/null || echo 0)
           if [ "$ASSETS" -gt 0 ]; then
             echo "v$VERSION 릴리스가 이미 있어요 (파일 $ASSETS개) · 건너뜀"
@@ -83,6 +100,9 @@ jobs:
           tagName: v__VERSION__
           releaseName: "SID Share v__VERSION__"
           releaseBody: |
+            ## 바뀐 내용
+            ${{ needs.check.outputs.notes }}
+
             ## 설치
             - **Windows**: `SID.Share_${{ needs.check.outputs.version }}_x64-setup.exe`
             - **Mac (Apple 실리콘, M1 이후)**: `SID.Share_${{ needs.check.outputs.version }}_aarch64.dmg`

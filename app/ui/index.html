@@ -137,6 +137,55 @@
       </div>
     </section>
 
+    <!-- 버전 정보 · 업데이트 -->
+    <section class="page view" id="view-about" hidden>
+      <div class="page-head">
+        <button class="icon-btn" data-go="main" aria-label="메인으로"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button>
+        <h1>버전 정보 · 업데이트</h1>
+      </div>
+      <div class="about-body">
+        <div class="about-left">
+          <div class="card ver-card">
+            <div class="grad-line"></div>
+            <div class="ver-top">
+              <img src="assets/sid-symbol.png" alt="" class="ver-symbol">
+              <div class="grow">
+                <div class="muted xs">지금 쓰는 버전</div>
+                <div class="ver-line"><span class="muted">SID Share</span> <span class="num ver-big" id="ab-ver"></span></div>
+                <div class="muted xs" id="ab-sub"></div>
+              </div>
+            </div>
+            <div class="ver-status" id="ab-status">
+              <span class="ver-status-icon" id="ab-icon"></span>
+              <div class="grow">
+                <div class="ver-status-title" id="ab-title"></div>
+                <div class="muted xs" id="ab-text"></div>
+              </div>
+              <button class="btn dark" id="ab-update" hidden></button>
+              <button class="btn ghost" id="ab-check">지금 확인</button>
+            </div>
+          </div>
+          <div class="card">
+            <h2 class="sec">업데이트 방식</h2>
+            <div class="modes" id="ab-modes"></div>
+          </div>
+          <div class="card">
+            <h2 class="sec">직접 설치</h2>
+            <p class="muted xs" style="line-height:1.6;margin:4px 0 10px">자동 업데이트가 안 될 때나 인터넷이 막힌 PC에 쓸 설치 파일을 받아요. 받은 파일을 실행하면 지금 버전 위에 덮어서 설치돼요. 설정과 이어받기 기록은 그대로 남아요.</p>
+            <div class="row" style="justify-content:flex-start">
+              <button class="btn ghost sm" id="ab-installer"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>최신 설치 파일 받기</button>
+              <button class="btn ghost sm" id="ab-all">모든 버전 보기</button>
+            </div>
+          </div>
+        </div>
+        <div class="card about-notes">
+          <h2 class="sec">바뀐 내용</h2>
+          <div id="ab-notes" class="notes"></div>
+        </div>
+      </div>
+      <div class="about-foot muted xs"><span id="ab-last"></span></div>
+    </section>
+
     <!-- 네트워크 진단 -->
     <section class="page view" id="view-net" hidden>
       <div class="page-head">
@@ -178,7 +227,7 @@
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 4h14v16H5z"/><path d="M9 9h6M9 13h6M9 17h3"/></svg>로그
       <span class="err-badge" id="err-badge" hidden>오류 <span class="num" id="err-count">0</span></span>
     </button>
-    <span class="muted">v<span id="ver"></span></span>
+    <button class="ver-link" data-go="about" title="버전 정보 · 업데이트">v<span id="ver"></span></button>
   </footer>
 </div>
 

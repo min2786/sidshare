@@ -314,3 +314,45 @@ button { cursor: pointer; }
 .ghost-name { font-size: 13.5px; font-weight: 700; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
 .ghost-target { font-size: 12px; font-weight: 600; margin-top: 2px; }
 
+
+/* 버전 정보 · 업데이트 */
+.ver-link { border: 0; background: transparent; color: var(--muted); font-size: 11.5px; padding: 4px 6px; border-radius: 6px; }
+.ver-link:hover { background: var(--bg); color: var(--ink); text-decoration: underline; }
+.about-body { flex: 1; min-height: 0; display: flex; gap: 18px; padding: 18px; overflow-y: auto; }
+.about-left { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+.ver-card { padding: 0; overflow: hidden; }
+.ver-card .grad-line { height: 5px; }
+.ver-top { display: flex; align-items: center; gap: 18px; padding: 18px 22px; }
+.ver-symbol { width: 40px; height: 56px; display: block; flex: none; }
+.ver-line { margin-top: 2px; }
+.ver-big { font-size: 28px; font-weight: 700; }
+.ver-status { margin: 0 22px 20px; padding: 14px 16px; border-radius: 12px; background: var(--bg); border: 1px solid var(--line); display: flex; align-items: center; gap: 14px; }
+.ver-status.avail { background: linear-gradient(90deg, #EEF7DC, #FBF4C8); border-color: #DCE9B4; }
+.ver-status-icon { width: 30px; height: 30px; border-radius: 50%; background: #EAF5D6; display: flex; align-items: center; justify-content: center; flex: none; color: var(--ink); }
+.ver-status.avail .ver-status-icon { background: var(--grad); }
+.ver-status.err .ver-status-icon { background: var(--err-bg); color: var(--err); }
+.ver-status-title { font-size: 14px; font-weight: 700; }
+.spin { width: 14px; height: 14px; border-radius: 50%; border: 2.5px solid #C9CDC2; border-top-color: var(--ink); animation: spin .8s linear infinite; display: block; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.modes { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.mode { display: flex; align-items: flex-start; gap: 12px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: #fff; text-align: left; }
+.mode.on { border-color: #B9D77F; background: var(--sel); }
+.mode .radio { margin-top: 1px; }
+.mode.on .radio { border-color: #6FA327; }
+.mode.on .radio::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #6FA327; }
+.mode-title { display: block; font-size: 13px; font-weight: 600; }
+.mode-desc { display: block; font-size: 11.5px; color: var(--muted); margin-top: 2px; line-height: 1.5; }
+.about-notes { width: 380px; flex: none; display: flex; flex-direction: column; min-height: 0; overflow-y: auto; }
+.notes { display: flex; flex-direction: column; gap: 14px; margin-top: 10px; }
+.note { padding-bottom: 12px; border-bottom: 1px solid #F0F2EC; }
+.note:last-child { border-bottom: 0; }
+.note-head { display: flex; align-items: center; gap: 8px; }
+.note-ver { font-size: 14px; font-weight: 700; }
+.note-tag { font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px; background: #F1F3EE; color: var(--ink2); }
+.note-tag.cur { background: var(--ink); color: #fff; }
+.note-tag.new { background: linear-gradient(90deg, #E4F2C8, #FBF1B8); color: var(--ink); }
+.note-text { font-size: 12.5px; color: var(--ink2); margin-top: 6px; line-height: 1.7; white-space: pre-line; }
+.about-foot { height: 32px; flex: none; display: flex; align-items: center; padding: 0 18px; border-top: 1px solid var(--line); background: #fff; }
+.about-body { align-items: flex-start; }
+.about-left > .card { flex: none; }
+.about-notes { max-height: none; overflow: visible; }
