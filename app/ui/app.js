@@ -4,7 +4,14 @@ const invoke = T.core.invoke;
 const $ = (id) => document.getElementById(id);
 
 let state = null;
-let selectedPeer = null; // addr
+const selected = new Set(); // 고른 기기 주소들
+let autoPicked = false;
+let dragOver = null;        // 끌어다 놓는 중 포인터 아래 기기
+const openGroups = new Set();
+const closedGroups = new Set();
+const usable = (p) => p.compat !== 'peer_old' && p.compat !== 'me_old';
+const chosenPeers = () => (state?.peers || []).filter((p) => selected.has(p.addr));
+const CHECK = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#2B2D2F" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg>';
 let tab = 'all';
 let staged = [];
 let reqShown = null;     // 지금 보여주는 요청 id
@@ -37,39 +44,54 @@ function render() {
   const le = $('listen-error');
   le.hidden = !state.listen_error; le.textContent = state.listen_error || '';
 
-  // 기기
-  if (selectedPeer && !state.peers.some((p) => p.addr === selectedPeer)) selectedPeer = null;
-  if (!selectedPeer && state.peers.length === 1) selectedPeer = state.peers[0].addr;
+  // 기기 (체크박스로 여러 명 선택)
+  const live = new Set(state.peers.map((p) => p.addr));
+  for (const x of [...selected]) if (!live.has(x)) selected.delete(x);
+  if (!selected.size && state.peers.length === 1 && !autoPicked) { selected.add(state.peers[0].addr); autoPicked = true; }
   $('peer-count').textContent = state.peers.length;
   $('peers-empty').hidden = state.peers.length > 0;
-  $('peers').innerHTML = state.peers.map((p) => `
-    <button class="peer ${p.addr === selectedPeer ? 'on' : ''} ${p.compat === 'peer_old' || p.compat === 'me_old' ? 'old' : ''}" data-peer="${esc(p.addr)}">
-      <span class="peer-icon">${p.manual ? ICON_LINK : p.os === 'macos' ? ICON_MAC : ICON_PC}</span>
-      <span class="grow">
-        <span class="peer-name" style="display:block">${esc(p.name)}</span>
-        <span class="peer-meta" style="display:block">${esc(OS[p.os] || p.os)} · ${p.ver ? 'v' + esc(p.ver) : esc(p.addr.split(':')[0])}${p.compat === 'peer_old' ? '<span class="ver-tag">업데이트 필요</span>' : p.compat === 'me_old' ? '<span class="ver-tag">이 PC가 옛 버전</span>' : ''}</span>
-      </span>
-      ${p.manual ? '' : '<span class="dot"></span>'}
-    </button>`).join('');
-  const peer = state.peers.find((p) => p.addr === selectedPeer);
-  const blocked = peer && (peer.compat === 'peer_old' || peer.compat === 'me_old');
-  $('target-name').textContent = peer ? peer.name : (state.peers.length ? '왼쪽에서 받을 기기를 고르세요' : '기기를 찾는 중…');
-  $('pick-folder').disabled = $('pick-files').disabled = !peer || blocked;
-  $('drop').classList.toggle('disabled', !peer);
+  const okPeers = state.peers.filter(usable);
+  const allOn = okPeers.length > 0 && okPeers.every((p) => selected.has(p.addr));
+  $('select-all').hidden = okPeers.length < 2;
+  $('select-all').textContent = allOn ? '선택 해제' : '전체 선택';
+  $('peers').innerHTML = state.peers.map((p) => {
+    const on = selected.has(p.addr);
+    const old = !usable(p);
+    return `
+    <div class="peer-row ${on ? 'on' : ''} ${old ? 'old' : ''} ${dragOver === p.addr ? 'drop-over' : ''}" data-row="${esc(p.addr)}">
+      <button class="peer-check" data-check="${esc(p.addr)}" aria-label="${esc(p.name)} 선택" title="${old ? '버전이 달라 고를 수 없어요' : '여러 명 고르기'}" ${old ? 'disabled' : ''}><span class="box">${on ? CHECK : ''}</span></button>
+      <button class="peer" data-peer="${esc(p.addr)}">
+        <span class="peer-icon">${p.manual ? ICON_LINK : p.os === 'macos' ? ICON_MAC : ICON_PC}</span>
+        <span class="grow">
+          <span class="peer-name" style="display:block">${esc(p.name)}</span>
+          <span class="peer-meta" style="display:block">${dragOver === p.addr ? '<b class="st-ok">여기에 놓으면 이 기기에만 보내요</b>' : `${esc(OS[p.os] || p.os)} · ${p.ver ? 'v' + esc(p.ver) : esc(p.addr.split(':')[0])}${p.compat === 'peer_old' ? '<span class="ver-tag">업데이트 필요</span>' : p.compat === 'me_old' ? '<span class="ver-tag">이 PC가 옛 버전</span>' : ''}`}</span>
+        </span>
+        ${p.manual ? '' : '<span class="dot"></span>'}
+      </button>
+    </div>`;
+  }).join('');
+  const chosen = chosenPeers();
+  const single = chosen.length === 1 ? chosen[0] : null;
+  const blocked = single && !usable(single);
+  $('target-name').textContent = !chosen.length ? (state.peers.length ? '왼쪽에서 받을 기기를 고르세요' : '기기를 찾는 중…') : single ? single.name : `${chosen.length}명에게 보내기`;
+  $('chips').hidden = chosen.length < 2;
+  $('chips').innerHTML = chosen.length < 2 ? '' : chosen.map((p) => `<span class="chip">${esc(p.name)}<button data-unpick="${esc(p.addr)}" aria-label="${esc(p.name)} 빼기"><svg width="10" height="10" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 2l8 8M10 2L2 10" stroke="currentColor" stroke-width="1.8"/></svg></button></span>`).join('');
+  $('pick-folder').disabled = $('pick-files').disabled = !chosen.length || blocked;
+  $('drop').classList.toggle('disabled', !chosen.length);
   $('drop').hidden = !!blocked;
   $('blocked').hidden = !blocked;
   if (blocked) {
-    if (peer.compat === 'peer_old') {
-      $('blocked-title').textContent = `${peer.name}의 SID Share가 옛 버전이에요 (v${peer.ver})`;
-      $('blocked-text').textContent = `버전이 달라 파일을 주고받을 수 없어요. ${peer.name} PC에서 SID Share를 업데이트하도록 알려주세요. v0.1.x는 자동 업데이트가 없어서 새 버전을 한 번 직접 설치해야 해요.`;
+    if (single.compat === 'peer_old') {
+      $('blocked-title').textContent = `${single.name}의 SID Share가 옛 버전이에요 (v${single.ver})`;
+      $('blocked-text').textContent = `버전이 달라 파일을 주고받을 수 없어요. ${single.name} PC에서 SID Share를 업데이트하도록 알려주세요. v0.1.x는 자동 업데이트가 없어서 새 버전을 한 번 직접 설치해야 해요.`;
       $('blocked-btn').hidden = true;
     } else {
-      $('blocked-title').textContent = `이 PC의 SID Share가 옛 버전이에요 (상대 v${peer.ver})`;
-      $('blocked-text').textContent = `버전이 달라 ${peer.name}와(과) 파일을 주고받을 수 없어요. 업데이트하면 바로 주고받을 수 있어요.`;
+      $('blocked-title').textContent = `이 PC의 SID Share가 옛 버전이에요 (상대 v${single.ver})`;
+      $('blocked-text').textContent = `버전이 달라 ${single.name}와(과) 파일을 주고받을 수 없어요. 업데이트하면 바로 주고받을 수 있어요.`;
       $('blocked-btn').hidden = false;
     }
   }
-  $('drop-title').textContent = peer ? `${peer.name}에게 보낼 파일·폴더를 끌어다 놓으세요` : '받을 기기를 먼저 고르세요';
+  $('drop-title').textContent = !chosen.length ? '받을 기기를 먼저 고르세요' : single ? `${single.name}에게 보낼 파일·폴더를 끌어다 놓으세요` : `${chosen.length}명에게 동시에 보낼 파일·폴더를 끌어다 놓으세요`;
 
   // 탐색기 우클릭으로 들어온 항목
   if (state.staged.length) staged.push(...state.staged);
@@ -77,8 +99,8 @@ function render() {
   if (staged.length) {
     $('staged-count').textContent = staged.length;
     $('staged-names').textContent = staged.map((s) => s.split(/[\\/]/).pop()).join(', ');
-    $('staged-send').disabled = !peer;
-    $('staged-send').textContent = peer ? `${peer.name}에게 보내기` : '받을 기기를 고르세요';
+    $('staged-send').disabled = !chosen.length || blocked;
+    $('staged-send').textContent = !chosen.length ? '받을 기기를 고르세요' : single ? `${single.name}에게 보내기` : `${chosen.length}명에게 보내기`;
   }
 
   // 새 버전 권유 배너: 다른 PC가 더 새 버전을 쓰거나, 옛 버전이라 막힌 적이 있을 때
@@ -140,34 +162,108 @@ function renderQueue() {
   $('up').textContent = mbps(up);
   $('down').textContent = mbps(down);
 
-  $('queue').innerHTML = list.map((j) => {
-    const L = jobLook(j);
-    const pct = j.total ? Math.min(100, (j.done / j.total) * 100) : 0;
-    const arrow = j.state === 'done' ? '✓' : j.kind === 'send' ? '↑' : '↓';
-    const dirCls = L.cls || j.kind;
-    const peer = j.kind === 'send' ? `→ ${j.peer}` : `← ${j.peer}`;
-    let detail = `${bytes(j.done)} / ${bytes(j.total)} · ${n(j.files)}개 파일`;
-    if (j.state === 'running' && j.speed > 0) detail += ` · ${mbps(j.speed)} · ${eta((j.total - j.done) / j.speed)}`;
-    if (j.message && j.state !== 'running') detail = j.message;
-    else if (j.message && j.state === 'running' && j.speed === 0) detail += ` · ${j.message}`;
-    if (j.state === 'done') detail = `${bytes(j.total)} · ${n(j.files)}개 파일 · ${j.message}`;
-    let actions = '';
-    if (j.kind === 'send' && ['running', 'connecting', 'retrying'].includes(j.state)) actions += `<button class="icon-btn" data-act="pause" data-id="${j.id}" aria-label="일시정지" title="일시정지"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="2" y="1" width="3" height="10" fill="currentColor"/><rect x="7" y="1" width="3" height="10" fill="currentColor"/></svg></button>`;
-    if (j.kind === 'send' && ['paused', 'failed'].includes(j.state)) actions += `<button class="icon-btn" data-act="resume" data-id="${j.id}" aria-label="이어서 보내기" title="이어서 보내기"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1l8 5-8 5z" fill="currentColor"/></svg></button>`;
-    if (j.kind === 'recv' && j.dest) actions += `<button class="icon-btn" data-act="open" data-path="${esc(j.dest)}" aria-label="폴더 열기" title="폴더 열기"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 7h6l2 2h10v10H3z"/></svg></button>`;
-    if (!ACTIVE.includes(j.state) || j.state === 'paused') actions += `<button class="icon-btn" data-act="remove" data-id="${j.id}" aria-label="목록에서 지우기" title="목록에서 지우기"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 2l8 8M10 2L2 10" stroke="currentColor" stroke-width="1.6"/></svg></button>`;
-    return `
+  // 여러 명에게 보낸 작업은 한 줄로 묶는다
+  const rows = [];
+  const seen = new Set();
+  for (const j of list) {
+    if (!j.group) { rows.push(jobRow(j)); continue; }
+    if (seen.has(j.group)) continue;
+    seen.add(j.group);
+    rows.push(groupRow(j.group, jobs.filter((x) => x.group === j.group)));
+  }
+  $('queue').innerHTML = rows.join('');
+}
+
+const IC_PAUSE = '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="2" y="1" width="3" height="10" fill="currentColor"/><rect x="7" y="1" width="3" height="10" fill="currentColor"/></svg>';
+const IC_PLAY = '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1l8 5-8 5z" fill="currentColor"/></svg>';
+const IC_X = '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 2l8 8M10 2L2 10" stroke="currentColor" stroke-width="1.6"/></svg>';
+const IC_FOLDER = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 7h6l2 2h10v10H3z"/></svg>';
+
+function jobDetail(j) {
+  let detail = `${bytes(j.done)} / ${bytes(j.total)} · ${n(j.files)}개 파일`;
+  if (j.state === 'running' && j.speed > 0) detail += ` · ${mbps(j.speed)} · ${eta((j.total - j.done) / j.speed)}`;
+  if (j.message && j.state !== 'running') detail = j.message;
+  else if (j.message && j.state === 'running' && j.speed === 0) detail += ` · ${j.message}`;
+  if (j.state === 'done') detail = `${bytes(j.total)} · ${n(j.files)}개 파일 · ${j.message}`;
+  return detail;
+}
+
+function jobActions(j, compact) {
+  let a = '';
+  if (j.kind === 'send' && ['running', 'connecting', 'retrying'].includes(j.state)) a += `<button class="icon-btn" data-act="pause" data-id="${j.id}" aria-label="일시정지" title="일시정지">${IC_PAUSE}</button>`;
+  if (j.kind === 'send' && ['paused', 'failed'].includes(j.state)) a += `<button class="icon-btn" data-act="resume" data-id="${j.id}" aria-label="이어서 보내기" title="이어서 보내기">${IC_PLAY}</button>`;
+  if (j.kind === 'recv' && j.dest) a += `<button class="icon-btn" data-act="open" data-path="${esc(j.dest)}" aria-label="폴더 열기" title="폴더 열기">${IC_FOLDER}</button>`;
+  if (!compact && (!ACTIVE.includes(j.state) || j.state === 'paused')) a += `<button class="icon-btn" data-act="remove" data-id="${j.id}" aria-label="목록에서 지우기" title="목록에서 지우기">${IC_X}</button>`;
+  return a;
+}
+
+function jobRow(j) {
+  const L = jobLook(j);
+  const pct = j.total ? Math.min(100, (j.done / j.total) * 100) : 0;
+  const arrow = j.state === 'done' ? '✓' : j.kind === 'send' ? '↑' : '↓';
+  const peer = j.kind === 'send' ? `→ ${j.peer}` : `← ${j.peer}`;
+  const detail = jobDetail(j);
+  return `
       <div class="job">
-        <div class="job-dir ${dirCls}">${arrow}</div>
+        <div class="job-dir ${L.cls || j.kind}">${arrow}</div>
         <div class="grow">
           <div class="job-top"><span class="job-title">${esc(j.title)}</span><span class="job-peer">${esc(peer)}</span></div>
           <div class="bar ${L.bar}"><div style="width:${j.state === 'done' ? 100 : pct}%"></div></div>
           <div class="job-bottom"><span title="${esc(detail)}">${esc(detail)}</span><span class="job-state ${L.st}">${L.label}</span></div>
           ${j.warn ? `<div class="job-warn">누락 프레임: ${esc(j.warn)}</div>` : ''}
         </div>
-        <div class="job-actions">${actions}</div>
+        <div class="job-actions">${jobActions(j)}</div>
       </div>`;
-  }).join('');
+}
+
+function groupRow(gid, members) {
+  const first = members[0];
+  const total = members.reduce((a, m) => a + m.total, 0);
+  const done = members.reduce((a, m) => a + (m.state === 'done' ? m.total : m.done), 0);
+  const pct = total ? Math.min(100, (done / total) * 100) : 0;
+  const cnt = (f) => members.filter(f).length;
+  const nDone = cnt((m) => m.state === 'done');
+  const nRun = cnt((m) => m.state === 'running');
+  const nWait = cnt((m) => ['connecting', 'asking'].includes(m.state));
+  const nProb = cnt((m) => ['retrying', 'interrupted', 'paused', 'failed', 'declined', 'incompatible'].includes(m.state));
+  const parts = [nDone && `완료 ${nDone}`, nRun && `보내는 중 ${nRun}`, nWait && `수락 대기 ${nWait}`, nProb && `확인 필요 ${nProb}`].filter(Boolean).join(' · ');
+  const allDone = nDone === members.length;
+  const speed = members.reduce((a, m) => a + (m.state === 'running' ? m.speed : 0), 0);
+  const open = !closedGroups.has(gid) && (openGroups.has(gid) || !allDone);
+  const anyRunning = members.some((m) => ['running', 'connecting', 'retrying'].includes(m.state));
+  const anyPaused = members.some((m) => ['paused', 'failed'].includes(m.state));
+  const inactive = members.every((m) => !ACTIVE.includes(m.state) || m.state === 'paused');
+  const L = allDone ? { st: 'st-ok', label: '모두 완료' } : nProb ? { st: 'st-warn', label: `전체 ${pct.toFixed(0)}%` } : { st: 'st-ok', label: `전체 ${pct.toFixed(0)}%` };
+  return `
+      <div class="group-job">
+        <div class="job flat">
+          <div class="job-dir ${allDone ? 'send' : nProb ? 'warn' : 'send'}">${allDone ? '✓' : '↑'}</div>
+          <div class="grow">
+            <div class="job-top"><span class="job-title">${esc(first.title)}</span><span class="job-peer">→ ${members.length}명</span></div>
+            <div class="bar ${allDone ? 'done' : ''}"><div style="width:${allDone ? 100 : pct}%"></div></div>
+            <div class="job-bottom"><span>${bytes(first.total)} × ${members.length}명 · ${parts}${speed > 0 ? ' · ' + mbps(speed) : ''}</span><span class="job-state ${L.st}">${L.label}</span></div>
+            ${first.warn ? `<div class="job-warn">누락 프레임: ${esc(first.warn)}</div>` : ''}
+          </div>
+          <div class="job-actions">
+            <button class="btn ghost sm" data-gtoggle="${gid}">${open ? '접기' : '받는 사람별'}</button>
+            ${anyRunning ? `<button class="icon-btn" data-gact="pause" data-gid="${gid}" aria-label="모두 일시정지" title="모두 일시정지">${IC_PAUSE}</button>` : ''}
+            ${anyPaused ? `<button class="icon-btn" data-gact="resume" data-gid="${gid}" aria-label="모두 이어서 보내기" title="모두 이어서 보내기">${IC_PLAY}</button>` : ''}
+            ${inactive ? `<button class="icon-btn" data-gact="remove" data-gid="${gid}" aria-label="목록에서 지우기" title="목록에서 지우기">${IC_X}</button>` : ''}
+          </div>
+        </div>
+        ${open ? `<div class="members">${members.map((m) => {
+          const ML = jobLook(m);
+          const mp = m.total ? Math.min(100, (m.done / m.total) * 100) : 0;
+          const d = jobDetail(m);
+          return `<div class="member">
+            <span class="member-name">${esc(m.peer)}</span>
+            <div class="bar thin ${ML.bar}"><div style="width:${m.state === 'done' ? 100 : mp}%"></div></div>
+            <span class="member-detail" title="${esc(d)}">${esc(d)}</span>
+            <span class="member-state job-state ${ML.st}">${ML.label}</span>
+            <span class="member-act">${jobActions(m, true)}</span>
+          </div>`;
+        }).join('')}</div>` : ''}
+      </div>`;
 }
 
 function renderRequest() {
@@ -227,14 +323,16 @@ function loop() {
   refresh().finally(() => setTimeout(loop, document.visibilityState === 'visible' ? 400 : 2000));
 }
 
-async function sendTo(addr, paths) {
-  const p = state.peers.find((x) => x.addr === addr);
-  if (!p || !paths.length) return;
-  if (p.compat === 'peer_old') { toast(`${p.name}의 SID Share가 옛 버전이라 보낼 수 없어요. 상대 PC에서 업데이트가 필요해요.`); return; }
-  if (p.compat === 'me_old') { toast('이 PC의 SID Share를 먼저 업데이트하세요.'); goUpdate(); return; }
+async function sendTo(addrs, paths) {
+  const ps = state.peers.filter((x) => addrs.includes(x.addr));
+  if (!ps.length || !paths.length) return;
+  const old = ps.find((p) => !usable(p));
+  if (old?.compat === 'peer_old') { toast(`${old.name}의 SID Share가 옛 버전이라 보낼 수 없어요. 상대 PC에서 업데이트가 필요해요.`); return; }
+  if (old?.compat === 'me_old') { toast('이 PC의 SID Share를 먼저 업데이트하세요.'); goUpdate(); return; }
   try {
-    await invoke('send_paths', { peerName: p.name, peerAddr: p.addr, paths });
-    toast(`${p.name}에게 보내기 시작`);
+    if (ps.length === 1) await invoke('send_paths', { peerName: ps[0].name, peerAddr: ps[0].addr, paths });
+    else await invoke('send_paths_multi', { targets: ps.map((p) => ({ name: p.name, addr: p.addr })), paths });
+    toast(ps.length === 1 ? `${ps[0].name}에게 보내기 시작` : `${ps.length}명에게 보내기 시작`);
     refresh();
   } catch (e) { toast(String(e)); }
 }
@@ -244,8 +342,29 @@ async function pick(directory) {
 }
 
 $('peers').addEventListener('click', (e) => {
-  const b = e.target.closest('[data-peer]'); if (!b) return;
-  selectedPeer = b.dataset.peer; render();
+  const c = e.target.closest('[data-check]');
+  const b = e.target.closest('[data-peer]');
+  const addr = c?.dataset.check || b?.dataset.peer;
+  if (!addr) return;
+  const p = state.peers.find((x) => x.addr === addr);
+  if (c || e.ctrlKey || e.metaKey) {
+    if (!usable(p)) { toast('버전이 달라 고를 수 없어요'); return; }
+    selected.has(addr) ? selected.delete(addr) : selected.add(addr);
+  } else {
+    selected.clear(); selected.add(addr);
+  }
+  render();
+});
+$('select-all').onclick = () => {
+  const ok = state.peers.filter(usable);
+  const all = ok.every((p) => selected.has(p.addr));
+  selected.clear();
+  if (!all) ok.forEach((p) => selected.add(p.addr));
+  render();
+};
+$('chips').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-unpick]'); if (!b) return;
+  selected.delete(b.dataset.unpick); render();
 });
 
 function goUpdate() {
@@ -255,10 +374,10 @@ function goUpdate() {
 $('ver-banner-btn').onclick = goUpdate;
 $('blocked-btn').onclick = goUpdate;
 
-$('pick-files').onclick = async () => { const r = await pick(false); if (r) sendTo(selectedPeer, [].concat(r)); };
-$('pick-folder').onclick = async () => { const r = await pick(true); if (r) sendTo(selectedPeer, [].concat(r)); };
+$('pick-files').onclick = async () => { const r = await pick(false); if (r) sendTo([...selected], [].concat(r)); };
+$('pick-folder').onclick = async () => { const r = await pick(true); if (r) sendTo([...selected], [].concat(r)); };
 $('staged-clear').onclick = () => { staged = []; render(); };
-$('staged-send').onclick = () => { const s = staged; staged = []; sendTo(selectedPeer, s); };
+$('staged-send').onclick = () => { const s = staged; staged = []; sendTo([...selected], s); };
 
 $('tabs').addEventListener('click', (e) => {
   const b = e.target.closest('[data-tab]'); if (!b) return;
@@ -268,6 +387,22 @@ $('tabs').addEventListener('click', (e) => {
 });
 
 $('queue').addEventListener('click', async (e) => {
+  const t = e.target.closest('[data-gtoggle]');
+  if (t) {
+    const g = t.dataset.gtoggle;
+    if (t.textContent.trim() === '접기') { closedGroups.add(g); openGroups.delete(g); } else { openGroups.add(g); closedGroups.delete(g); }
+    renderQueue(); return;
+  }
+  const ga = e.target.closest('[data-gact]');
+  if (ga) {
+    const ms = state.jobs.filter((j) => j.group === ga.dataset.gid);
+    for (const m of ms) {
+      if (ga.dataset.gact === 'pause' && ['running', 'connecting', 'retrying'].includes(m.state)) await invoke('pause_job', { id: m.id });
+      if (ga.dataset.gact === 'resume' && ['paused', 'failed'].includes(m.state)) await invoke('resume_job', { id: m.id });
+      if (ga.dataset.gact === 'remove') await invoke('remove_job', { id: m.id });
+    }
+    refresh(); return;
+  }
   const b = e.target.closest('[data-act]'); if (!b) return;
   const { act, id, path } = b.dataset;
   if (act === 'pause') await invoke('pause_job', { id });
@@ -320,27 +455,80 @@ $('rename-form').onsubmit = async (e) => {
   $('rename').hidden = true; toast('저장했어요. 앱을 다시 켜면 다른 PC에 새 이름으로 보여요.'); refresh();
 };
 
-// 끌어다 놓기: 기기 위에 놓으면 그 기기로, 다른 곳에 놓으면 선택한 기기로
+// 끌어다 놓기: 빈 곳에 놓으면 고른 기기(들)로, 기기 위에 놓으면 그 기기에만
 function peerAt(pos) {
   if (!pos) return null;
   const r = window.devicePixelRatio || 1;
   const el = document.elementFromPoint(pos.x / r, pos.y / r);
-  return el?.closest('[data-peer]')?.dataset.peer || null;
+  return el?.closest('[data-row]')?.dataset.row || null;
 }
-T.webview.getCurrentWebview().onDragDropEvent((ev) => {
+let dragInfo = null;
+function setDragOver(addr) {
+  if (dragOver === addr) return;
+  dragOver = addr;
+  document.querySelectorAll('.peer-row').forEach((x) => x.classList.toggle('drop-over', x.dataset.row === addr));
+}
+function showDrag(pos) {
+  const chosen = chosenPeers().filter(usable);
+  const over = state?.peers.find((p) => p.addr === dragOver);
+  const g = $('drag-ghost');
+  const r = window.devicePixelRatio || 1;
+  if (pos) { g.style.left = pos.x / r + 18 + 'px'; g.style.top = pos.y / r + 14 + 'px'; }
+  g.hidden = false;
+  let target, warn = false;
+  if (over) {
+    if (!usable(over)) { target = `${over.name}: 버전이 달라 보낼 수 없어요`; warn = true; }
+    else target = `→ ${over.name} 님에게만`;
+  } else if (chosen.length > 1) target = `→ ${chosen.length}명에게 보내기`;
+  else if (chosen.length === 1) target = `→ ${chosen[0].name} 님에게 보내기`;
+  else { target = '받을 기기 위에 놓거나 먼저 고르세요'; warn = true; }
+  $('drag-target').textContent = target;
+  $('drag-target').classList.toggle('st-warn', warn);
+  $('drag-target').classList.toggle('st-ok', !warn);
+  const tint = $('drag-tint');
+  tint.hidden = false;
+  tint.classList.toggle('muted-tint', !!over || !chosen.length);
+  $('drag-tint-title').textContent = chosen.length > 1 ? `놓으면 ${chosen.length}명에게 보내요` : chosen.length === 1 ? `놓으면 ${chosen[0].name}에게 보내요` : '받을 기기를 먼저 고르세요';
+  $('drag-tint-names').textContent = chosen.length > 1 ? chosen.map((p) => p.name).join(' · ') : '';
+  $('drag-tint-hint').textContent = chosen.length ? '한 명에게만 보내려면 왼쪽 기기 위에 놓으세요' : '왼쪽 기기 위에 바로 놓아도 돼요';
+}
+function hideDrag() {
+  $('drag-ghost').hidden = true;
+  $('drag-tint').hidden = true;
+  setDragOver(null);
+  dragInfo = null;
+}
+T.webview.getCurrentWebview().onDragDropEvent(async (ev) => {
   const p = ev.payload;
-  document.querySelectorAll('.peer.drop-over').forEach((x) => x.classList.remove('drop-over'));
-  if (p.type === 'enter' || p.type === 'over') {
-    $('drop').classList.add('over');
-    const a = peerAt(p.position);
-    if (a) document.querySelector(`[data-peer="${CSS.escape(a)}"]`)?.classList.add('drop-over');
+  if (p.type === 'enter') {
+    dragInfo = { count: p.paths?.length || 0 };
+    $('drag-count').textContent = dragInfo.count || '';
+    $('drag-name').textContent = '파일';
+    invoke('path_summary', { paths: p.paths || [] }).then((s) => {
+      if (!dragInfo) return;
+      $('drag-count').textContent = s.count;
+      $('drag-name').textContent = s.count > 1 ? `${s.first} 외 ${s.count - 1}개` : s.first;
+    }).catch(() => {});
+    setDragOver(peerAt(p.position));
+    showDrag(p.position);
+  } else if (p.type === 'over') {
+    setDragOver(peerAt(p.position));
+    showDrag(p.position);
   } else if (p.type === 'leave') {
-    $('drop').classList.remove('over');
+    hideDrag();
   } else if (p.type === 'drop') {
-    $('drop').classList.remove('over');
-    const target = peerAt(p.position) || selectedPeer;
-    if (target) { selectedPeer = target; sendTo(target, p.paths); }
-    else { staged.push(...p.paths); render(); toast('받을 기기를 고른 뒤 "보내기"를 누르세요'); }
+    const over = peerAt(p.position);
+    hideDrag();
+    if (over) {
+      const op = state.peers.find((x) => x.addr === over);
+      if (op && usable(op)) { selected.clear(); selected.add(over); }
+      sendTo([over], p.paths);
+    } else if (selected.size) {
+      sendTo([...selected], p.paths);
+    } else {
+      staged.push(...p.paths); render(); toast('받을 기기를 고른 뒤 "보내기"를 누르세요');
+    }
+    render();
   }
 });
 

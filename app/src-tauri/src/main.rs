@@ -57,6 +57,8 @@ struct SavedSend {
     /// 업데이트 직후 자동으로 이어 보내기
     #[serde(default)]
     auto_resume: bool,
+    #[serde(default)]
+    group: Option<String>,
 }
 
 // ───────────────────────── 화면에 보내는 데이터 ─────────────────────────
@@ -76,6 +78,8 @@ struct JobView {
     message: String,
     dest: Option<String>,
     warn: Option<String>,
+    /// 여러 명에게 한꺼번에 보낸 작업 묶음
+    group: Option<String>,
     #[serde(skip)]
     notified_problem: bool,
 }
@@ -227,6 +231,7 @@ impl AppState {
                     done: j.done,
                     warn: j.warn.clone(),
                     auto_resume: auto_resume && matches!(j.state, "running" | "connecting" | "retrying"),
+                    group: j.group.clone(),
                 })
             })
             .collect();
@@ -479,10 +484,10 @@ fn run_send(app: AppHandle, st: Arc<AppState>, id: String, job: Arc<send::SendJo
 }
 
 #[allow(clippy::too_many_arguments)]
-fn add_send_job(st: &AppState, id: &str, peer: String, addr: SocketAddr, paths: Vec<PathBuf>, title: String, files: usize, total: u64, done: u64, warn: Option<String>, job: Option<Arc<send::SendJob>>, state: &'static str, message: String) {
+fn add_send_job(st: &AppState, id: &str, peer: String, addr: SocketAddr, paths: Vec<PathBuf>, title: String, files: usize, total: u64, done: u64, warn: Option<String>, job: Option<Arc<send::SendJob>>, state: &'static str, message: String, group: Option<String>) {
     let mut g = st.inner.lock().unwrap();
     g.jobs.retain(|j| j.id != id);
-    g.jobs.push(JobView { id: id.into(), kind: "send", peer, title, files, total, done, speed: 0.0, state, message, dest: None, warn, notified_problem: false });
+    g.jobs.push(JobView { id: id.into(), kind: "send", peer, title, files, total, done, speed: 0.0, state, message, dest: None, warn, group, notified_problem: false });
     g.sends.insert(id.into(), SendCtl { paths, addr, job, handle: None });
 }
 
@@ -544,10 +549,72 @@ async fn send_paths(app: AppHandle, peer_name: String, peer_addr: String, paths:
     if let Some(w) = &warn {
         st.log.warn("W-SEQ-002", format!("보내는 시퀀스에 누락 프레임 · {w}"), "");
     }
-    add_send_job(&st, &id, peer_name, addr, inputs, title, files.len(), total, 0, warn, Some(Arc::new(job)), "connecting", "상대가 수락하기를 기다리는 중".into());
+    add_send_job(&st, &id, peer_name, addr, inputs, title, files.len(), total, 0, warn, Some(Arc::new(job)), "connecting", "상대가 수락하기를 기다리는 중".into(), None);
     st.save_sends(false);
     start_send(app, id.clone());
     Ok(id)
+}
+
+#[derive(Deserialize)]
+struct Target {
+    name: String,
+    addr: String,
+}
+
+/// 여러 명에게 같은 파일을 보낸다. 파일 목록은 한 번만 만들고, 받는 사람마다 작업이 따로 진행된다.
+#[tauri::command]
+async fn send_paths_multi(app: AppHandle, targets: Vec<Target>, paths: Vec<String>) -> Result<String, String> {
+    if targets.len() == 1 {
+        let t = &targets[0];
+        return send_paths(app, t.name.clone(), t.addr.clone(), paths).await;
+    }
+    let st = app_state(&app);
+    let live = st.peers.list();
+    let mut parsed = Vec::new();
+    for t in &targets {
+        let addr: SocketAddr = t.addr.parse().map_err(|_| format!("{}의 주소가 올바르지 않아요", t.name))?;
+        if let Some(p) = live.iter().find(|p| p.addr == addr) {
+            if !p.compatible() {
+                return Err(format!("{}: {}", t.name, send::Incompatible { peer_version: Some(p.ver.clone()), peer_older: p.pv < sidshare_core::PROTOCOL }));
+            }
+        }
+        parsed.push((t.name.clone(), addr));
+    }
+    let group = uuid::Uuid::new_v4().to_string();
+    let inputs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    let (base, files) = build_job(&st, "", inputs.clone()).await?;
+    let (_, title, warn) = summarize(&files);
+    let total: u64 = files.iter().map(|f| f.1).sum();
+    let names: Vec<String> = parsed.iter().map(|p| p.0.clone()).collect();
+    st.log.info("I-SEND-004", format!("여러 명에게 보내기 · {title} → {} · {}개 파일 · {}", names.join(", "), files.len(), fmt_bytes(total)));
+    let mut ids = Vec::new();
+    for (name, addr) in parsed {
+        let id = uuid::Uuid::new_v4().to_string();
+        let job = send::SendJob { app_version: base.app_version.clone(), job_id: id.clone(), from_id: base.from_id.clone(), from_name: base.from_name.clone(), items: base.items.clone() };
+        add_send_job(&st, &id, name, addr, inputs.clone(), title.clone(), files.len(), total, 0, warn.clone(), Some(Arc::new(job)), "connecting", "상대가 수락하기를 기다리는 중".into(), Some(group.clone()));
+        ids.push(id);
+    }
+    st.save_sends(false);
+    for id in ids {
+        start_send(app.clone(), id);
+    }
+    Ok(group)
+}
+
+#[derive(Serialize)]
+struct PathSummary {
+    count: usize,
+    files: usize,
+    dirs: usize,
+    first: String,
+}
+
+/// 끌어다 놓는 중 표시용: 몇 개인지, 첫 항목 이름
+#[tauri::command]
+fn path_summary(paths: Vec<String>) -> PathSummary {
+    let dirs = paths.iter().filter(|p| std::path::Path::new(p).is_dir()).count();
+    let first = paths.first().map(|p| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.clone())).unwrap_or_default();
+    PathSummary { count: paths.len(), files: paths.len() - dirs, dirs, first }
 }
 
 #[tauri::command]
@@ -894,7 +961,7 @@ fn handle_incoming(app: AppHandle, mut rx: mpsc::UnboundedReceiver<receive::Inco
                         g.jobs.push(JobView {
                             id: offer.job_id.clone(), kind: "recv", peer: offer.from_name.clone(), title, files: files.len(),
                             total: offer.total_bytes, done: 0, speed: 0.0, state: "asking", message: "수락을 기다리는 중".into(),
-                            dest: None, warn, notified_problem: false,
+                            dest: None, warn, group: None, notified_problem: false,
                         });
                         g.requests.push((view, respond));
                     }
@@ -910,7 +977,7 @@ fn handle_incoming(app: AppHandle, mut rx: mpsc::UnboundedReceiver<receive::Inco
                         g.jobs.push(JobView {
                             id: offer.job_id.clone(), kind: "recv", peer: offer.from_name.clone(), title, files: files.len(),
                             total: offer.total_bytes, done: 0, speed: 0.0, state: "running", message: String::new(),
-                            dest: Some(dest.to_string_lossy().into_owned()), warn, notified_problem: false,
+                            dest: Some(dest.to_string_lossy().into_owned()), warn, group: None, notified_problem: false,
                         });
                     }
                     if let Some(j) = g.jobs.iter_mut().find(|j| j.id == offer.job_id) {
@@ -1092,7 +1159,7 @@ fn main() {
             for s in saved {
                 let Ok(addr) = s.addr.parse::<SocketAddr>() else { continue };
                 let msg = if s.auto_resume { "업데이트 후 이어서 보내는 중".to_string() } else { "앱을 다시 켜서 멈춤 · ▶ 눌러 이어서 보내기".to_string() };
-                add_send_job(&state, &s.id, s.peer.clone(), addr, s.paths.iter().map(PathBuf::from).collect(), s.title.clone(), s.files, s.total, s.done, s.warn.clone(), None, "paused", msg);
+                add_send_job(&state, &s.id, s.peer.clone(), addr, s.paths.iter().map(PathBuf::from).collect(), s.title.clone(), s.files, s.total, s.done, s.warn.clone(), None, "paused", msg, s.group.clone());
                 if s.auto_resume {
                     state.log.info("I-UPD-011", format!("업데이트 후 이어 보내기 · {} → {}", s.title, s.peer));
                     start_send(handle.clone(), s.id.clone());
@@ -1223,7 +1290,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            get_state, send_paths, pause_job, resume_job, remove_job, respond, reveal, set_name, add_manual_peer, remove_manual_peer, free_space,
+            get_state, send_paths, send_paths_multi, path_summary, pause_job, resume_job, remove_job, respond, reveal, set_name, add_manual_peer, remove_manual_peer, free_space,
             get_logs, open_log_dir, export_logs, send_logs,
             net_check, fix_firewall, set_iface, probe, restart_app,
             check_update, install_update, open_releases
