@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, State, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
@@ -1135,9 +1135,15 @@ fn main() {
             });
 
             // 트레이
+            // 오른쪽 클릭 메뉴: 버전 정보 + 열기 + 업데이트 확인 + 종료
+            let version = MenuItem::with_id(app, "version", format!("SID Share v{}", env!("CARGO_PKG_VERSION")), false, None::<&str>)?;
+            let sep1 = tauri::menu::PredefinedMenuItem::separator(app)?;
             let open = MenuItem::with_id(app, "open", "SID Share 열기", true, None::<&str>)?;
+            let check = MenuItem::with_id(app, "check_update", "업데이트 확인", true, None::<&str>)?;
+            let sep2 = tauri::menu::PredefinedMenuItem::separator(app)?;
             let quit = MenuItem::with_id(app, "quit", "종료", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &quit])?;
+            let menu = Menu::with_items(app, &[&version, &sep1, &open, &check, &sep2, &quit])?;
+            let version_item = version.clone();
             let idle_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
             let busy_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-active.png"))?;
             let tray = TrayIconBuilder::with_id("main")
@@ -1147,6 +1153,19 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, e| match e.id.as_ref() {
                     "open" => show_main(app),
+                    "check_update" => {
+                        let app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            match check_update_inner(&app, false).await {
+                                Ok(Some(v)) => {
+                                    notify(&app, "SID Share 새 버전이 있어요", &format!("v{v} · 창을 열어 업데이트 버튼을 누르세요"));
+                                    show_main(&app);
+                                }
+                                Ok(None) => notify(&app, "최신 버전이에요", &format!("SID Share v{}", env!("CARGO_PKG_VERSION"))),
+                                Err(e) => notify(&app, "업데이트를 확인하지 못했어요", &format!("인터넷 연결을 확인하세요 · {e}")),
+                            }
+                        });
+                    }
                     "quit" => {
                         if let Some(st) = app.try_state::<Arc<AppState>>() {
                             st.save_sends(false);
@@ -1156,8 +1175,9 @@ fn main() {
                     }
                     _ => {}
                 })
+                // 한 번 클릭은 아무 동작 없음, 두 번 클릭하면 창 열기
                 .on_tray_icon_event(|tray, e| {
-                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                    if let TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } = e {
                         show_main(tray.app_handle());
                     }
                 })
@@ -1166,8 +1186,19 @@ fn main() {
             let st3 = state.clone();
             tauri::async_runtime::spawn(async move {
                 let mut busy_prev = false;
+                let mut upd_prev: Option<String> = None;
                 loop {
                     tokio::time::sleep(Duration::from_secs(1)).await;
+                    // 새 버전이 있으면 메뉴의 버전 줄에 표시
+                    let upd = st3.inner.lock().unwrap().update.version.clone();
+                    if upd != upd_prev {
+                        let text = match &upd {
+                            Some(v) => format!("SID Share v{} · 새 버전 v{v} 있음", env!("CARGO_PKG_VERSION")),
+                            None => format!("SID Share v{}", env!("CARGO_PKG_VERSION")),
+                        };
+                        let _ = version_item.set_text(text);
+                        upd_prev = upd;
+                    }
                     let (busy, up, down) = {
                         let g = st3.inner.lock().unwrap();
                         let run = |k: &str| g.jobs.iter().filter(|j| j.kind == k && j.state == "running").map(|j| j.speed).sum::<f64>();
