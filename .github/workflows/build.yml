@@ -17,7 +17,7 @@ jobs:
             name: windows
             args: ""
             bundle: target/release/bundle/nsis/*.exe
-          - os: macos-latest
+          - os: macos-15-intel
             name: macos-universal
             args: --target universal-apple-darwin
             bundle: target/universal-apple-darwin/release/bundle/dmg/*.dmg
@@ -55,7 +55,7 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bin: sidshare.exe
-          - os: macos-latest
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             bin: sidshare
     runs-on: ${{ matrix.os }}

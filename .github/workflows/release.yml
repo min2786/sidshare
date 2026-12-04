@@ -82,8 +82,9 @@ jobs:
             platform: windows
             args: ""
             rust_target: ""
-          # Mac은 실리콘·인텔 공통(universal) 하나로 빌드 (Mac 빌드 서버 대기를 한 번으로)
-          - os: macos-latest
+          # Mac은 실리콘·인텔 공통(universal) 하나로 빌드.
+          # Apple 실리콘 빌드 서버(macos-latest)는 자주 부족해서 대기하다 취소되므로 인텔 서버에서 빌드한다.
+          - os: macos-15-intel
             platform: mac
             args: --target universal-apple-darwin
             rust_target: aarch64-apple-darwin,x86_64-apple-darwin
