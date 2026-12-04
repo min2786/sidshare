@@ -16,12 +16,20 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, BufReader, BufWriter};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
+/// 수락할 때 정하는 것
+#[derive(Debug, Clone)]
+pub struct AcceptOpts {
+    pub dest: PathBuf,
+    /// 이미 있는 같은 파일(이름·크기·해시 일치)은 건너뛰기
+    pub skip_identical: bool,
+}
+
 pub enum Incoming {
-    /// 새 전송 요청. `respond`로 저장 폴더(수락) 또는 None(거절)을 보낸다.
-    Request { offer: Offer, from: SocketAddr, respond: oneshot::Sender<Option<PathBuf>> },
+    /// 새 전송 요청. `respond`로 수락(저장 위치) 또는 None(거절)을 보낸다.
+    Request { offer: Offer, from: SocketAddr, respond: oneshot::Sender<Option<AcceptOpts>> },
     /// 이전에 수락한 작업이 다시 연결되어 묻지 않고 이어받기 시작
     Resumed { offer: Offer, dest: PathBuf },
     Progress { job_id: String, progress: Progress },
@@ -64,13 +72,21 @@ impl ResumeBook {
 
 pub async fn serve(port: u16, events: mpsc::UnboundedSender<Incoming>, book: ResumeBook) -> Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port)).await.with_context(|| format!("포트 {port}를 열 수 없음"))?;
+    let acceptor = crate::tls::acceptor()?;
     loop {
         let (sock, from) = listener.accept().await?;
         let ev = events.clone();
         let book = book.clone();
+        let acceptor = acceptor.clone();
         tokio::spawn(async move {
             let mut job_id = String::new();
-            if let Err(e) = handle(sock, from, &ev, &book, &mut job_id).await {
+            let r = async {
+                sock.set_nodelay(true)?;
+                let tls = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(sock)).await.context("암호화 연결 시간 초과")?.context("암호화 연결 실패")?;
+                handle(tls, from, &ev, &book, &mut job_id).await
+            }
+            .await;
+            if let Err(e) = r {
                 let _ = ev.send(Incoming::Failed { job_id, error: format!("{e:#}") });
             }
         });
@@ -117,15 +133,14 @@ fn load_offsets(dest: &Path, offer: &Offer, paths: &[PathBuf]) -> Vec<u64> {
         .collect()
 }
 
-async fn handle(
-    sock: TcpStream,
+async fn handle<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    sock: S,
     from: SocketAddr,
     ev: &mpsc::UnboundedSender<Incoming>,
     book: &ResumeBook,
     job_id_out: &mut String,
 ) -> Result<()> {
-    sock.set_nodelay(true)?;
-    let (rd, wr) = sock.into_split();
+    let (rd, wr) = tokio::io::split(sock);
     let mut rd = BufReader::with_capacity(1 << 20, rd);
     let mut wr = BufWriter::new(wr);
 
@@ -139,10 +154,10 @@ async fn handle(
     let paths: Vec<PathBuf> = offer.entries.iter().map(|e| sanitize_rel_path(&e.path)).collect::<Result<_>>()?;
 
     let known = book.get(&offer.job_id);
-    let dest = match known {
+    let opts = match known {
         Some(d) => {
             let _ = ev.send(Incoming::Resumed { offer: offer.clone(), dest: d.clone() });
-            Some(d)
+            Some(AcceptOpts { dest: d, skip_identical: false })
         }
         None => {
             let (tx, rx) = oneshot::channel();
@@ -150,15 +165,31 @@ async fn handle(
             rx.await.unwrap_or(None)
         }
     };
-    let Some(dest) = dest else {
+    let Some(AcceptOpts { dest, skip_identical }) = opts else {
         write_json(&mut wr, &Reply::Decline { reason: "받는 사람이 거절함".into() }).await?;
         return Ok(());
     };
     book.insert(&offer.job_id, dest.clone());
 
     let abs: Vec<PathBuf> = paths.iter().map(|p| dest.join(p)).collect();
-    let offsets = load_offsets(&dest, &offer, &abs);
-    write_json(&mut wr, &Reply::Accept { offsets: offsets.clone() }).await?;
+    let fresh = !state_path(&dest, &offer.job_id).exists();
+    let mut offsets = load_offsets(&dest, &offer, &abs);
+    let mut verify = Vec::new();
+    if fresh && skip_identical {
+        // 같은 이름·크기 파일이 이미 있으면 해시를 보내 보내는 쪽에서 비교하게 한다
+        let cands: Vec<(usize, PathBuf)> = offer.entries.iter().zip(&abs).enumerate()
+            .filter(|(_, (e, p))| std::fs::metadata(p).map(|m| m.is_file() && m.len() == e.size).unwrap_or(false))
+            .map(|(i, (_, p))| (i, p.clone()))
+            .collect();
+        let hashed = tokio::task::spawn_blocking(move || {
+            cands.into_iter().filter_map(|(i, p)| hash_file(&p).ok().map(|h| (i, h))).collect::<Vec<_>>()
+        }).await?;
+        for (i, h) in hashed {
+            offsets[i] = SKIP;
+            verify.push(Verify { index: i as u32, hash: h });
+        }
+    }
+    write_json(&mut wr, &Reply::Accept { offsets: offsets.clone(), verify }).await?;
 
     let skipped: u64 = offer.entries.iter().zip(&offsets).map(|(e, &o)| if o == SKIP { e.size } else { o }).sum();
     let total = offer.total_bytes;

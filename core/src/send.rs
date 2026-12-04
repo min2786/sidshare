@@ -69,7 +69,8 @@ async fn send_once(addr: SocketAddr, job: &SendJob, progress: &mpsc::UnboundedSe
         .await
         .context("연결 시간 초과")??;
     stream.set_nodelay(true)?;
-    let (rd, wr) = stream.into_split();
+    let tls = crate::tls::connector()?.connect(crate::tls::server_name(), stream).await.context("암호화 연결 실패")?;
+    let (rd, wr) = tokio::io::split(tls);
     let mut rd = BufReader::new(rd);
     let mut wr = BufWriter::with_capacity(1 << 20, wr);
 
@@ -88,12 +89,27 @@ async fn send_once(addr: SocketAddr, job: &SendJob, progress: &mpsc::UnboundedSe
     )
     .await?;
 
-    let offsets = match read_json::<_, Reply>(&mut rd).await? {
-        Reply::Accept { offsets } => offsets,
+    let (mut offsets, verify) = match read_json::<_, Reply>(&mut rd).await? {
+        Reply::Accept { offsets, verify } => (offsets, verify),
         Reply::Decline { reason } => return Err(Fatal(format!("상대가 거절함: {reason}")).into()),
     };
     if offsets.len() != job.items.len() {
         bail!("받는 쪽 응답 형식 오류");
+    }
+    // 받는 쪽에 이미 있는 같은 이름·크기 파일: 해시가 같으면 건너뛰고 다르면 처음부터
+    if !verify.is_empty() {
+        let paths: Vec<(usize, std::path::PathBuf, String)> = verify
+            .into_iter()
+            .filter(|v| (v.index as usize) < job.items.len())
+            .map(|v| (v.index as usize, job.items[v.index as usize].abs.clone(), v.hash))
+            .collect();
+        let differ = tokio::task::spawn_blocking(move || {
+            paths.into_iter().filter(|(_, p, h)| hash_file(p).map(|x| &x != h).unwrap_or(true)).map(|(i, _, _)| i).collect::<Vec<_>>()
+        })
+        .await?;
+        for i in differ {
+            offsets[i] = 0;
+        }
     }
     let mut done: u64 = job
         .items

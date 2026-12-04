@@ -1,12 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! SID Share 앱: 전송 엔진(sidshare-core) + 트레이 + 알림 + 화면(ui/)
+//! SID Share 앱: 전송 엔진(sidshare-core) + 트레이 + 알림 + 로그 + 네트워크 진단 + 자동 업데이트
+
+mod logs;
+mod net;
 
 use serde::{Deserialize, Serialize};
 use sidshare_core::{discovery, protocol::Offer, receive, scan, send, sequence, Progress, DEFAULT_PORT, DISCOVERY_PORT};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
@@ -14,6 +18,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager, State, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::{mpsc, oneshot};
 
 // ───────────────────────── 설정 ─────────────────────────
@@ -26,12 +31,32 @@ struct Config {
     /// 보낸 사람 ID → 기억한 저장 위치
     remember: HashMap<String, String>,
     manual_peers: Vec<ManualPeer>,
+    /// 기기 찾기에 쓸 네트워크 IP (없으면 자동)
+    #[serde(default)]
+    iface: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 struct ManualPeer {
     name: String,
     addr: String,
+}
+
+/// 앱을 다시 켜도 이어서 보낼 수 있도록 저장하는 보내기 작업
+#[derive(Serialize, Deserialize, Clone)]
+struct SavedSend {
+    id: String,
+    peer: String,
+    addr: String,
+    paths: Vec<String>,
+    title: String,
+    files: usize,
+    total: u64,
+    done: u64,
+    warn: Option<String>,
+    /// 업데이트 직후 자동으로 이어 보내기
+    #[serde(default)]
+    auto_resume: bool,
 }
 
 // ───────────────────────── 화면에 보내는 데이터 ─────────────────────────
@@ -91,6 +116,18 @@ struct DirView {
     free: Option<u64>,
 }
 
+#[derive(Serialize, Clone, Default)]
+struct UpdateView {
+    /// 새 버전 (없으면 None)
+    version: Option<String>,
+    notes: String,
+    /// idle | downloading | installing | restarting | error
+    stage: String,
+    got: u64,
+    total: u64,
+    error: String,
+}
+
 #[derive(Serialize)]
 struct Snapshot {
     me: MeView,
@@ -100,6 +137,8 @@ struct Snapshot {
     recent_dirs: Vec<DirView>,
     staged: Vec<String>,
     listen_error: Option<String>,
+    unseen_errors: usize,
+    update: UpdateView,
 }
 
 #[derive(Serialize)]
@@ -108,13 +147,16 @@ struct MeView {
     ip: String,
     port: u16,
     version: String,
+    os: &'static str,
 }
 
 // ───────────────────────── 앱 상태 ─────────────────────────
 
 struct SendCtl {
-    job: Arc<send::SendJob>,
+    paths: Vec<PathBuf>,
     addr: SocketAddr,
+    /// 파일 목록 (앱 재시작 후에는 이어 보낼 때 다시 훑는다)
+    job: Option<Arc<send::SendJob>>,
     handle: Option<tauri::async_runtime::JoinHandle<()>>,
 }
 
@@ -122,23 +164,24 @@ struct Inner {
     cfg: Config,
     jobs: Vec<JobView>,
     sends: HashMap<String, SendCtl>,
-    requests: Vec<(RequestView, oneshot::Sender<Option<PathBuf>>)>,
+    requests: Vec<(RequestView, oneshot::Sender<Option<receive::AcceptOpts>>)>,
     staged: Vec<String>,
     listen_error: Option<String>,
+    discovery_error: Option<String>,
+    update: UpdateView,
 }
 
 struct AppState {
     inner: Mutex<Inner>,
-    cfg_path: PathBuf,
+    dir: PathBuf,
     peers: discovery::PeerTable,
+    log: logs::Logger,
 }
 
 impl AppState {
     fn save_cfg(&self, cfg: &Config) {
-        if let Some(p) = self.cfg_path.parent() {
-            let _ = std::fs::create_dir_all(p);
-        }
-        let _ = std::fs::write(&self.cfg_path, serde_json::to_vec_pretty(cfg).unwrap_or_default());
+        let _ = std::fs::create_dir_all(&self.dir);
+        let _ = std::fs::write(self.dir.join("config.json"), serde_json::to_vec_pretty(cfg).unwrap_or_default());
     }
     fn with_job(&self, id: &str, f: impl FnOnce(&mut JobView)) {
         let mut g = self.inner.lock().unwrap();
@@ -146,6 +189,35 @@ impl AppState {
             f(j);
         }
     }
+    /// 끝나지 않은 보내기 작업 저장
+    fn save_sends(&self, auto_resume: bool) {
+        let g = self.inner.lock().unwrap();
+        let list: Vec<SavedSend> = g
+            .jobs
+            .iter()
+            .filter(|j| j.kind == "send" && !matches!(j.state, "done" | "declined"))
+            .filter_map(|j| {
+                let c = g.sends.get(&j.id)?;
+                Some(SavedSend {
+                    id: j.id.clone(),
+                    peer: j.peer.clone(),
+                    addr: c.addr.to_string(),
+                    paths: c.paths.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+                    title: j.title.clone(),
+                    files: j.files,
+                    total: j.total,
+                    done: j.done,
+                    warn: j.warn.clone(),
+                    auto_resume: auto_resume && matches!(j.state, "running" | "connecting" | "retrying"),
+                })
+            })
+            .collect();
+        let _ = std::fs::write(self.dir.join("sends.json"), serde_json::to_vec_pretty(&list).unwrap_or_default());
+    }
+}
+
+fn app_state(app: &AppHandle) -> Arc<AppState> {
+    app.state::<Arc<AppState>>().inner().clone()
 }
 
 fn notify(app: &AppHandle, title: &str, body: &str) {
@@ -184,7 +256,8 @@ fn summarize(files: &[(String, u64)]) -> (Vec<GroupView>, String, Option<String>
                     let ranges: Vec<String> = s.missing.iter().take(3)
                         .map(|(a, b)| if a == b { format!("{a:0w$}", w = s.pad) } else { format!("{a:0w$}–{b:0w$}", w = s.pad) })
                         .collect();
-                    let w = format!("{}프레임 중 {} 누락 ({}프레임)", s.count as u64 + s.missing_count(), ranges.join(", "), s.missing_count());
+                    let more = if s.missing.len() > 3 { " 외" } else { "" };
+                    let w = format!("{}프레임 중 {}{} 누락 ({}프레임)", s.count as u64 + s.missing_count(), ranges.join(", "), more, s.missing_count());
                     warns.push(format!("{} {}", s.label(), w));
                     Some(w)
                 };
@@ -220,17 +293,55 @@ fn summarize(files: &[(String, u64)]) -> (Vec<GroupView>, String, Option<String>
 
 // ───────────────────────── 보내기 ─────────────────────────
 
-fn start_send(app: AppHandle, id: String) {
-    let st = app.state::<Arc<AppState>>().inner().clone();
-    let (job, addr) = {
+async fn build_job(st: &AppState, id: &str, paths: Vec<PathBuf>) -> Result<(send::SendJob, Vec<(String, u64)>), String> {
+    let items = tauri::async_runtime::spawn_blocking(move || scan::scan(&paths))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))?;
+    if items.is_empty() {
+        return Err("보낼 파일이 없어요 (빈 폴더)".into());
+    }
+    let files: Vec<(String, u64)> = items.iter().map(|i| (i.entry.path.clone(), i.entry.size)).collect();
+    let (me_id, me_name) = {
         let g = st.inner.lock().unwrap();
-        let Some(c) = g.sends.get(&id) else { return };
-        (c.job.clone(), c.addr)
+        (g.cfg.id.clone(), g.cfg.name.clone())
     };
-    st.with_job(&id, |j| { j.state = "connecting"; j.message = "연결 중".into(); j.speed = 0.0; });
+    Ok((send::SendJob { job_id: id.to_string(), from_id: me_id, from_name: me_name, items }, files))
+}
 
+fn start_send(app: AppHandle, id: String) {
+    let st = app_state(&app);
+    st.with_job(&id, |j| { j.state = "connecting"; j.message = "연결 중".into(); j.speed = 0.0; });
+    tauri::async_runtime::spawn(async move {
+        // 앱 재시작 후라면 파일 목록을 다시 만든다 (같은 작업 ID → 받는 쪽이 이어받기)
+        let (job, addr, paths) = {
+            let g = st.inner.lock().unwrap();
+            let Some(c) = g.sends.get(&id) else { return };
+            (c.job.clone(), c.addr, c.paths.clone())
+        };
+        let job = match job {
+            Some(j) => j,
+            None => match build_job(&st, &id, paths).await {
+                Ok((j, _)) => {
+                    let j = Arc::new(j);
+                    if let Some(c) = st.inner.lock().unwrap().sends.get_mut(&id) {
+                        c.job = Some(j.clone());
+                    }
+                    j
+                }
+                Err(e) => {
+                    st.log.err("E-SEND-003", "보낼 파일을 다시 읽지 못함", e.clone());
+                    st.with_job(&id, |j| { j.state = "failed"; j.message = format!("원본 파일을 찾을 수 없어요: {e}"); });
+                    return;
+                }
+            },
+        };
+        run_send(app, st, id, job, addr);
+    });
+}
+
+fn run_send(app: AppHandle, st: Arc<AppState>, id: String, job: Arc<send::SendJob>, addr: SocketAddr) {
     let (tx, mut rx) = mpsc::unbounded_channel::<Progress>();
-    // 진행 상황 → 화면 상태
     {
         let st = st.clone();
         let app = app.clone();
@@ -239,12 +350,23 @@ fn start_send(app: AppHandle, id: String) {
             let mut last = (Instant::now(), 0u64);
             while let Some(p) = rx.recv().await {
                 match p {
-                    Progress::Accepted { skipped_bytes, .. } => st.with_job(&id, |j| {
-                        j.state = "running";
-                        j.done = skipped_bytes;
-                        j.message = if skipped_bytes > 0 { format!("{}부터 이어서 보내는 중", fmt_bytes(skipped_bytes)) } else { String::new() };
-                        last = (Instant::now(), skipped_bytes);
-                    }),
+                    Progress::Accepted { skipped_bytes, total_bytes } => {
+                        let mut peer = String::new();
+                        st.with_job(&id, |j| {
+                            j.state = "running";
+                            j.done = skipped_bytes;
+                            j.message = if skipped_bytes >= total_bytes && total_bytes > 0 {
+                                "상대 PC에 이미 같은 파일이 있어 건너뜀".into()
+                            } else if skipped_bytes > 0 {
+                                format!("{} 건너뜀 (이어받기·같은 파일)", fmt_bytes(skipped_bytes))
+                            } else {
+                                String::new()
+                            };
+                            last = (Instant::now(), skipped_bytes);
+                            peer = j.peer.clone();
+                        });
+                        st.log.info("I-SEND-000", format!("{peer} 님이 수락 · {} 중 {} 건너뜀", fmt_bytes(total_bytes), fmt_bytes(skipped_bytes)));
+                    }
                     Progress::Bytes { done, .. } => st.with_job(&id, |j| {
                         let dt = last.0.elapsed().as_secs_f64();
                         if dt > 0.2 {
@@ -252,10 +374,10 @@ fn start_send(app: AppHandle, id: String) {
                             j.speed = if j.speed == 0.0 { inst } else { j.speed * 0.7 + inst * 0.3 };
                             last = (Instant::now(), done);
                         }
-                        j.done = done;
+                        j.done = done.min(j.total);
                         j.state = "running";
                     }),
-                    Progress::Retrying { wait_secs, .. } => {
+                    Progress::Retrying { wait_secs, attempt, reason } => {
                         let mut first = false;
                         let mut name = String::new();
                         st.with_job(&id, |j| {
@@ -264,24 +386,28 @@ fn start_send(app: AppHandle, id: String) {
                             j.message = format!("연결 끊김 · {wait_secs}초 후 다시 시도 (다시 연결되면 자동 재개)");
                             first = !j.notified_problem;
                             j.notified_problem = true;
-                            name = j.title.clone();
+                            name = format!("{} → {}", j.title, j.peer);
                         });
                         if first {
+                            st.log.warn("W-NET-004", format!("연결 끊김 · {name}"), reason);
                             notify(&app, "연결이 끊겨 잠시 멈췄어요", &format!("{name} · 다시 연결되면 이어서 보냅니다"));
+                        } else if attempt % 10 == 0 {
+                            st.log.warn("W-NET-004", format!("다시 연결 시도 {attempt}회째 · {name}"), reason);
                         }
                     }
                     Progress::Finished { bytes, secs } => {
-                        let mut t = String::new();
+                        let mut t = (String::new(), String::new());
                         st.with_job(&id, |j| {
                             j.state = "done";
                             j.done = j.total;
                             j.speed = 0.0;
                             j.message = format!("{} · 평균 {:.0} MB/s · 검증 완료", fmt_secs(secs), bytes as f64 / 1e6 / secs.max(0.001));
-                            t = format!("{} 님에게 전송 완료", j.peer);
+                            t = (format!("{} 님에게 전송 완료", j.peer), format!("{} · {}", j.title, j.message));
                             j.notified_problem = false;
                         });
-                        let body = st.inner.lock().unwrap().jobs.iter().find(|j| j.id == id).map(|j| format!("{} · {}", j.title, j.message)).unwrap_or_default();
-                        notify(&app, &t, &body);
+                        st.log.info("I-SEND-001", format!("{} · {}", t.0, t.1));
+                        st.save_sends(false);
+                        notify(&app, &t.0, &t.1);
                     }
                     Progress::FileDone { .. } => {}
                 }
@@ -293,8 +419,7 @@ fn start_send(app: AppHandle, id: String) {
     let app2 = app.clone();
     let id2 = id.clone();
     let handle = tauri::async_runtime::spawn(async move {
-        let r = send::send_with_retry(addr, &job, tx, 0).await;
-        if let Err(e) = r {
+        if let Err(e) = send::send_with_retry(addr, &job, tx, 0).await {
             let declined = e.downcast_ref::<send::Fatal>().is_some();
             let msg = format!("{e:#}");
             let mut title = String::new();
@@ -302,8 +427,11 @@ fn start_send(app: AppHandle, id: String) {
                 j.state = if declined { "declined" } else { "failed" };
                 j.speed = 0.0;
                 j.message = msg.clone();
-                title = j.title.clone();
+                title = format!("{} → {}", j.title, j.peer);
             });
+            let (lv, code) = logs::classify(&msg);
+            st2.log.write(lv, code, format!("보내기 {} · {title}", if declined { "거절됨" } else { "실패" }), msg.clone());
+            st2.save_sends(false);
             notify(&app2, if declined { "전송이 거절됐어요" } else { "전송 실패" }, &format!("{title} · {msg}"));
         }
     });
@@ -313,11 +441,20 @@ fn start_send(app: AppHandle, id: String) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn add_send_job(st: &AppState, id: &str, peer: String, addr: SocketAddr, paths: Vec<PathBuf>, title: String, files: usize, total: u64, done: u64, warn: Option<String>, job: Option<Arc<send::SendJob>>, state: &'static str, message: String) {
+    let mut g = st.inner.lock().unwrap();
+    g.jobs.retain(|j| j.id != id);
+    g.jobs.push(JobView { id: id.into(), kind: "send", peer, title, files, total, done, speed: 0.0, state, message, dest: None, warn, notified_problem: false });
+    g.sends.insert(id.into(), SendCtl { paths, addr, job, handle: None });
+}
+
 // ───────────────────────── 명령 (화면 → 앱) ─────────────────────────
 
 #[tauri::command]
 fn get_state(st: State<Arc<AppState>>) -> Snapshot {
     let peers_live = st.peers.list();
+    let unseen = st.log.unseen_errors.load(Ordering::Relaxed);
     let mut g = st.inner.lock().unwrap();
     let staged = std::mem::take(&mut g.staged);
     let mut peers: Vec<PeerView> = peers_live
@@ -329,73 +466,48 @@ fn get_state(st: State<Arc<AppState>>) -> Snapshot {
             peers.push(PeerView { id: format!("manual:{}", m.addr), name: m.name.clone(), os: "manual".into(), addr: m.addr.clone(), manual: true });
         }
     }
+    let ip = g.cfg.iface.clone().unwrap_or_else(|| local_ip_address::local_ip().map(|i| i.to_string()).unwrap_or_else(|_| "-".into()));
     Snapshot {
-        me: MeView {
-            name: g.cfg.name.clone(),
-            ip: local_ip_address::local_ip().map(|i| i.to_string()).unwrap_or_else(|_| "-".into()),
-            port: DEFAULT_PORT,
-            version: env!("CARGO_PKG_VERSION").into(),
-        },
+        me: MeView { name: g.cfg.name.clone(), ip, port: DEFAULT_PORT, version: env!("CARGO_PKG_VERSION").into(), os: sidshare_core::this_os() },
         peers,
         jobs: g.jobs.iter().rev().cloned().collect(),
         requests: g.requests.iter().map(|r| r.0.clone()).collect(),
         recent_dirs: g.cfg.recent_dirs.iter().map(|d| DirView { path: d.clone(), free: fs2::available_space(d).ok() }).collect(),
         staged,
-        listen_error: g.listen_error.clone(),
+        listen_error: g.listen_error.clone().or_else(|| g.discovery_error.clone()),
+        unseen_errors: unseen,
+        update: g.update.clone(),
     }
 }
 
 #[tauri::command]
 async fn send_paths(app: AppHandle, peer_name: String, peer_addr: String, paths: Vec<String>) -> Result<String, String> {
-    let st = app.state::<Arc<AppState>>().inner().clone();
+    let st = app_state(&app);
     let addr: SocketAddr = peer_addr.parse().map_err(|_| "받는 기기 주소가 올바르지 않아요".to_string())?;
-    let inputs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-    let items = tauri::async_runtime::spawn_blocking(move || scan::scan(&inputs))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("{e:#}"))?;
-    if items.is_empty() {
-        return Err("보낼 파일이 없어요 (빈 폴더)".into());
-    }
-    let files: Vec<(String, u64)> = items.iter().map(|i| (i.entry.path.clone(), i.entry.size)).collect();
-    let (_, title, warn) = summarize(&files);
     let id = uuid::Uuid::new_v4().to_string();
-    let (me_id, me_name) = {
-        let g = st.inner.lock().unwrap();
-        (g.cfg.id.clone(), g.cfg.name.clone())
-    };
-    let job = send::SendJob { job_id: id.clone(), from_id: me_id, from_name: me_name, items };
-    {
-        let mut g = st.inner.lock().unwrap();
-        g.jobs.push(JobView {
-            id: id.clone(),
-            kind: "send",
-            peer: peer_name,
-            title,
-            files: files.len(),
-            total: files.iter().map(|f| f.1).sum(),
-            done: 0,
-            speed: 0.0,
-            state: "connecting",
-            message: "상대가 수락하기를 기다리는 중".into(),
-            dest: None,
-            warn,
-            notified_problem: false,
-        });
-        g.sends.insert(id.clone(), SendCtl { job: Arc::new(job), addr, handle: None });
+    let inputs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    let (job, files) = build_job(&st, &id, inputs.clone()).await?;
+    let (_, title, warn) = summarize(&files);
+    let total = files.iter().map(|f| f.1).sum();
+    st.log.info("I-SEND-002", format!("보내기 요청 · {title} → {peer_name} ({peer_addr}) · {}개 파일 · {}", files.len(), fmt_bytes(total)));
+    if let Some(w) = &warn {
+        st.log.warn("W-SEQ-002", format!("보내는 시퀀스에 누락 프레임 · {w}"), "");
     }
+    add_send_job(&st, &id, peer_name, addr, inputs, title, files.len(), total, 0, warn, Some(Arc::new(job)), "connecting", "상대가 수락하기를 기다리는 중".into());
+    st.save_sends(false);
     start_send(app, id.clone());
     Ok(id)
 }
 
 #[tauri::command]
 fn pause_job(app: AppHandle, id: String) {
-    let st = app.state::<Arc<AppState>>();
+    let st = app_state(&app);
     let h = st.inner.lock().unwrap().sends.get_mut(&id).and_then(|c| c.handle.take());
     if let Some(h) = h {
         h.abort();
     }
     st.with_job(&id, |j| { j.state = "paused"; j.speed = 0.0; j.message = "일시정지됨 · 받은 부분은 상대 PC에 저장돼 있어요".into(); });
+    st.save_sends(false);
 }
 
 #[tauri::command]
@@ -405,25 +517,31 @@ fn resume_job(app: AppHandle, id: String) {
 
 #[tauri::command]
 fn remove_job(app: AppHandle, id: String) {
-    let st = app.state::<Arc<AppState>>();
-    let mut g = st.inner.lock().unwrap();
-    if let Some(mut c) = g.sends.remove(&id) {
-        if let Some(h) = c.handle.take() {
-            h.abort();
+    let st = app_state(&app);
+    {
+        let mut g = st.inner.lock().unwrap();
+        if let Some(mut c) = g.sends.remove(&id) {
+            if let Some(h) = c.handle.take() {
+                h.abort();
+            }
         }
+        g.jobs.retain(|j| j.id != id);
     }
-    g.jobs.retain(|j| j.id != id);
+    st.save_sends(false);
 }
 
 #[tauri::command]
-fn respond(app: AppHandle, id: String, dir: Option<String>, remember: bool) -> Result<(), String> {
-    let st = app.state::<Arc<AppState>>();
+fn respond(app: AppHandle, id: String, dir: Option<String>, remember: bool, skip_identical: bool) -> Result<(), String> {
+    let st = app_state(&app);
     let mut g = st.inner.lock().unwrap();
     let Some(pos) = g.requests.iter().position(|r| r.0.id == id) else { return Err("이미 처리된 요청이에요".into()) };
     let (req, tx) = g.requests.remove(pos);
     match dir {
         Some(d) => {
-            std::fs::create_dir_all(&d).map_err(|e| format!("폴더를 만들 수 없어요: {e}"))?;
+            if let Err(e) = std::fs::create_dir_all(&d) {
+                g.requests.insert(pos, (req, tx));
+                return Err(format!("폴더를 만들 수 없어요: {e}"));
+            }
             g.cfg.recent_dirs.retain(|x| x != &d);
             g.cfg.recent_dirs.insert(0, d.clone());
             g.cfg.recent_dirs.truncate(6);
@@ -433,18 +551,21 @@ fn respond(app: AppHandle, id: String, dir: Option<String>, remember: bool) -> R
             let cfg = g.cfg.clone();
             if let Some(j) = g.jobs.iter_mut().find(|j| j.id == id) {
                 j.state = "running";
-                j.message = String::new();
+                j.message = if skip_identical { "같은 파일 확인 중".into() } else { String::new() };
                 j.dest = Some(d.clone());
             }
             drop(g);
             st.save_cfg(&cfg);
-            let _ = tx.send(Some(PathBuf::from(d)));
+            st.log.info("I-RECV-001", format!("{} 님의 요청 수락 · 저장 위치 {d}", req.from_name));
+            let _ = tx.send(Some(receive::AcceptOpts { dest: PathBuf::from(d), skip_identical }));
         }
         None => {
             if let Some(j) = g.jobs.iter_mut().find(|j| j.id == id) {
                 j.state = "declined";
                 j.message = "거절함".into();
             }
+            drop(g);
+            st.log.info("I-RECV-003", format!("{} 님의 요청 거절", req.from_name));
             let _ = tx.send(None);
         }
     }
@@ -458,12 +579,13 @@ fn reveal(app: AppHandle, path: String) {
 
 #[tauri::command]
 fn set_name(app: AppHandle, name: String) {
-    let st = app.state::<Arc<AppState>>();
+    let st = app_state(&app);
     let cfg = {
         let mut g = st.inner.lock().unwrap();
         g.cfg.name = name.trim().chars().take(40).collect();
         g.cfg.clone()
     };
+    st.log.info("I-APP-003", format!("PC 이름 변경 · {}", cfg.name));
     st.save_cfg(&cfg);
 }
 
@@ -471,7 +593,7 @@ fn set_name(app: AppHandle, name: String) {
 fn add_manual_peer(app: AppHandle, name: String, addr: String) -> Result<(), String> {
     let addr = if addr.contains(':') { addr } else { format!("{addr}:{DEFAULT_PORT}") };
     addr.parse::<SocketAddr>().map_err(|_| "IP 주소 형식이 올바르지 않아요 (예: 192.168.0.31)".to_string())?;
-    let st = app.state::<Arc<AppState>>();
+    let st = app_state(&app);
     let cfg = {
         let mut g = st.inner.lock().unwrap();
         g.cfg.manual_peers.retain(|p| p.addr != addr);
@@ -483,37 +605,240 @@ fn add_manual_peer(app: AppHandle, name: String, addr: String) -> Result<(), Str
 }
 
 #[tauri::command]
+fn remove_manual_peer(app: AppHandle, addr: String) {
+    let st = app_state(&app);
+    let cfg = {
+        let mut g = st.inner.lock().unwrap();
+        g.cfg.manual_peers.retain(|p| p.addr != addr);
+        g.cfg.clone()
+    };
+    st.save_cfg(&cfg);
+}
+
+#[tauri::command]
 fn free_space(path: String) -> Option<u64> {
     fs2::available_space(&path).ok()
+}
+
+// ── 로그 ──
+
+#[tauri::command]
+fn get_logs(app: AppHandle) -> Vec<logs::LogEntry> {
+    let st = app_state(&app);
+    st.log.unseen_errors.store(0, Ordering::Relaxed);
+    st.log.recent(2000)
+}
+
+fn log_header(st: &AppState) -> String {
+    let g = st.inner.lock().unwrap();
+    format!(
+        "SID Share v{} 로그\nPC: {} · {} · IP {}\n만든 시각: {}",
+        env!("CARGO_PKG_VERSION"),
+        g.cfg.name,
+        sidshare_core::this_os(),
+        local_ip_address::local_ip().map(|i| i.to_string()).unwrap_or_default(),
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+    )
+}
+
+#[tauri::command]
+fn open_log_dir(app: AppHandle) {
+    let st = app_state(&app);
+    let _ = app.opener().open_path(st.log.dir.to_string_lossy(), None::<&str>);
+}
+
+#[tauri::command]
+fn export_logs(app: AppHandle, path: String) -> Result<(), String> {
+    let st = app_state(&app);
+    std::fs::write(&path, st.log.export_text(&log_header(&st))).map_err(|e| e.to_string())
+}
+
+/// 로그를 텍스트 파일로 만들어 관리자 PC로 보낸다
+#[tauri::command]
+async fn send_logs(app: AppHandle, peer_name: String, peer_addr: String) -> Result<String, String> {
+    let st = app_state(&app);
+    let name = {
+        let g = st.inner.lock().unwrap();
+        g.cfg.name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect::<String>()
+    };
+    let dir = std::env::temp_dir().join("sidshare-logs");
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join(format!("SIDShare-log-{name}-{}.txt", chrono::Local::now().format("%Y%m%d-%H%M")));
+    std::fs::write(&file, st.log.export_text(&log_header(&st))).map_err(|e| e.to_string())?;
+    send_paths(app, peer_name, peer_addr, vec![file.to_string_lossy().into_owned()]).await
+}
+
+// ── 네트워크 진단 ──
+
+#[derive(Serialize)]
+struct NetReport {
+    firewall: &'static str,
+    port_ok: bool,
+    port_error: Option<String>,
+    discovery_ok: bool,
+    discovery_error: Option<String>,
+    peers: usize,
+    interfaces: Vec<net::Iface>,
+    iface: Option<String>,
+    current_ip: String,
+    os: &'static str,
+}
+
+#[tauri::command]
+async fn net_check(app: AppHandle) -> NetReport {
+    let st = app_state(&app);
+    let firewall = tauri::async_runtime::spawn_blocking(net::firewall_status).await.unwrap_or("unknown");
+    let peers = st.peers.list().len();
+    let g = st.inner.lock().unwrap();
+    NetReport {
+        firewall,
+        port_ok: g.listen_error.is_none(),
+        port_error: g.listen_error.clone(),
+        discovery_ok: g.discovery_error.is_none(),
+        discovery_error: g.discovery_error.clone(),
+        peers,
+        interfaces: net::interfaces(),
+        iface: g.cfg.iface.clone(),
+        current_ip: local_ip_address::local_ip().map(|i| i.to_string()).unwrap_or_default(),
+        os: sidshare_core::this_os(),
+    }
+}
+
+#[tauri::command]
+async fn fix_firewall(app: AppHandle) -> Result<(), String> {
+    let st = app_state(&app);
+    let r = tauri::async_runtime::spawn_blocking(net::fix_firewall).await.map_err(|e| e.to_string())?;
+    match &r {
+        Ok(()) => st.log.info("I-NET-002", "방화벽 규칙 다시 등록"),
+        Err(e) => st.log.warn("W-NET-002", "방화벽 규칙 등록 실패", e.clone()),
+    }
+    r
+}
+
+#[tauri::command]
+fn set_iface(app: AppHandle, ip: Option<String>) {
+    let st = app_state(&app);
+    let cfg = {
+        let mut g = st.inner.lock().unwrap();
+        g.cfg.iface = ip;
+        g.cfg.clone()
+    };
+    st.log.info("I-NET-003", format!("기기 찾기 네트워크 변경 · {}", cfg.iface.clone().unwrap_or_else(|| "자동".into())));
+    st.save_cfg(&cfg);
+}
+
+#[tauri::command]
+async fn probe(addr: String) -> Result<u64, String> {
+    let a: SocketAddr = addr.parse().map_err(|_| "주소 형식 오류".to_string())?;
+    net::probe(a).await
+}
+
+#[tauri::command]
+fn restart_app(app: AppHandle) {
+    let st = app_state(&app);
+    st.save_sends(true);
+    app.restart();
+}
+
+// ── 자동 업데이트 ──
+
+async fn check_update_inner(app: &AppHandle, notify_user: bool) -> Result<Option<String>, String> {
+    let st = app_state(app);
+    let up = app.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| e.to_string())?;
+    let Some(up) = up else { return Ok(None) };
+    let first = {
+        let mut g = st.inner.lock().unwrap();
+        let first = g.update.version.as_deref() != Some(up.version.as_str());
+        g.update.version = Some(up.version.clone());
+        g.update.notes = up.body.clone().unwrap_or_default();
+        first
+    };
+    if first {
+        st.log.info("I-UPD-001", format!("새 버전 v{} 있음", up.version));
+        if notify_user {
+            notify(app, "SID Share 새 버전이 있어요", &format!("v{} · 창 위쪽의 업데이트 버튼을 누르세요", up.version));
+        }
+    }
+    Ok(Some(up.version))
+}
+
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<Option<String>, String> {
+    check_update_inner(&app, false).await
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    let st = app_state(&app);
+    let up = app.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| e.to_string())?;
+    let Some(up) = up else { return Err("이미 최신 버전이에요".into()) };
+    {
+        let mut g = st.inner.lock().unwrap();
+        g.update.stage = "downloading".into();
+        g.update.got = 0;
+        g.update.total = 0;
+        g.update.error.clear();
+    }
+    st.log.info("I-UPD-002", format!("v{} 업데이트 시작", up.version));
+    let st2 = st.clone();
+    let st3 = st.clone();
+    let r = up
+        .download_and_install(
+            move |chunk, total| {
+                let mut g = st2.inner.lock().unwrap();
+                g.update.got += chunk as u64;
+                g.update.total = total.unwrap_or(0);
+            },
+            move || {
+                // 설치 직전: 전송 상태 저장 (다시 켜지면 이어서)
+                st3.inner.lock().unwrap().update.stage = "installing".into();
+                st3.save_sends(true);
+            },
+        )
+        .await;
+    match r {
+        Ok(()) => {
+            st.inner.lock().unwrap().update.stage = "restarting".into();
+            st.log.info("I-UPD-010", format!("v{} 설치 완료 · 다시 시작", up.version));
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            app.restart();
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            {
+                let mut g = st.inner.lock().unwrap();
+                g.update.stage = "error".into();
+                g.update.error = msg.clone();
+            }
+            st.log.err("E-UPD-001", "업데이트 실패", msg.clone());
+            Err(msg)
+        }
+    }
 }
 
 // ───────────────────────── 받기 ─────────────────────────
 
 fn handle_incoming(app: AppHandle, mut rx: mpsc::UnboundedReceiver<receive::Incoming>) {
-    let st = app.state::<Arc<AppState>>().inner().clone();
+    let st = app_state(&app);
     tauri::async_runtime::spawn(async move {
         let mut speed_marks: HashMap<String, (Instant, u64)> = HashMap::new();
         while let Some(ev) = rx.recv().await {
             match ev {
                 receive::Incoming::Request { offer, from, respond } => {
                     let view = request_view(&st, &offer, from);
+                    let files: Vec<(String, u64)> = offer.entries.iter().map(|e| (e.path.clone(), e.size)).collect();
+                    let (_, title, warn) = summarize(&files);
+                    st.log.info("I-RECV-000", format!("{} 님({})의 전송 요청 · {title} · {}개 파일 · {}", offer.from_name, from.ip(), files.len(), fmt_bytes(offer.total_bytes)));
+                    if let Some(w) = &warn {
+                        st.log.warn("W-SEQ-002", format!("받을 시퀀스에 누락 프레임 · {w}"), "");
+                    }
                     {
                         let mut g = st.inner.lock().unwrap();
                         g.jobs.retain(|j| j.id != offer.job_id);
                         g.jobs.push(JobView {
-                            id: offer.job_id.clone(),
-                            kind: "recv",
-                            peer: offer.from_name.clone(),
-                            title: view.groups.first().map(|_| summarize(&offer.entries.iter().map(|e| (e.path.clone(), e.size)).collect::<Vec<_>>()).1).unwrap_or_default(),
-                            files: offer.entries.len(),
-                            total: offer.total_bytes,
-                            done: 0,
-                            speed: 0.0,
-                            state: "asking",
-                            message: "수락을 기다리는 중".into(),
-                            dest: None,
-                            warn: view.groups.iter().find_map(|g| g.warn.clone()),
-                            notified_problem: false,
+                            id: offer.job_id.clone(), kind: "recv", peer: offer.from_name.clone(), title, files: files.len(),
+                            total: offer.total_bytes, done: 0, speed: 0.0, state: "asking", message: "수락을 기다리는 중".into(),
+                            dest: None, warn, notified_problem: false,
                         });
                         g.requests.push((view, respond));
                     }
@@ -521,6 +846,7 @@ fn handle_incoming(app: AppHandle, mut rx: mpsc::UnboundedReceiver<receive::Inco
                     show_main(&app);
                 }
                 receive::Incoming::Resumed { offer, dest } => {
+                    st.log.info("I-RECV-004", format!("{} 님 다시 연결 · 이어받기 · {}", offer.from_name, dest.display()));
                     let mut g = st.inner.lock().unwrap();
                     if !g.jobs.iter().any(|j| j.id == offer.job_id) {
                         let files: Vec<(String, u64)> = offer.entries.iter().map(|e| (e.path.clone(), e.size)).collect();
@@ -541,10 +867,8 @@ fn handle_incoming(app: AppHandle, mut rx: mpsc::UnboundedReceiver<receive::Inco
                     Progress::Accepted { skipped_bytes, .. } => {
                         speed_marks.insert(job_id.clone(), (Instant::now(), skipped_bytes));
                         st.with_job(&job_id, |j| {
-                            j.done = skipped_bytes;
-                            if skipped_bytes > 0 {
-                                j.message = format!("{}부터 이어서 받는 중", fmt_bytes(skipped_bytes));
-                            }
+                            j.done = skipped_bytes.min(j.total);
+                            j.message = if skipped_bytes > 0 { format!("{} 건너뜀 (이어받기·같은 파일)", fmt_bytes(skipped_bytes)) } else { String::new() };
                         });
                     }
                     Progress::Bytes { done, .. } => {
@@ -559,7 +883,7 @@ fn handle_incoming(app: AppHandle, mut rx: mpsc::UnboundedReceiver<receive::Inco
                             if let Some(i) = inst {
                                 j.speed = if j.speed == 0.0 { i } else { j.speed * 0.7 + i * 0.3 };
                             }
-                            j.done = done;
+                            j.done = done.min(j.total);
                             j.state = "running";
                         });
                     }
@@ -573,26 +897,39 @@ fn handle_incoming(app: AppHandle, mut rx: mpsc::UnboundedReceiver<receive::Inco
                             j.message = format!("{} · 평균 {:.0} MB/s · 검증 완료", fmt_secs(secs), bytes as f64 / 1e6 / secs.max(0.001));
                             info = (format!("{} 님에게서 받기 완료", j.peer), format!("{} · {}", j.title, fmt_bytes(j.total)));
                         });
+                        st.log.info("I-RECV-002", format!("{} · {}", info.0, info.1));
                         notify(&app, &info.0, &info.1);
                     }
                     _ => {}
                 },
                 receive::Incoming::Failed { job_id, error } => {
+                    let (lv, code) = logs::classify(&error);
                     let mut first = None;
+                    let mut name = String::new();
+                    let mut known = false;
                     st.with_job(&job_id, |j| {
+                        known = true;
+                        name = format!("{} ← {}", j.title, j.peer);
                         if j.state == "done" || j.state == "declined" {
                             return;
                         }
-                        j.state = "interrupted";
+                        let disk = code.starts_with("E-DISK");
+                        j.state = if disk { "failed" } else { "interrupted" };
                         j.speed = 0.0;
-                        j.message = format!("{error} · 다시 연결되면 자동 재개");
+                        j.message = if disk { format!("{error} · 로그에서 해결 방법 확인") } else { format!("{error} · 다시 연결되면 자동 재개") };
                         if !j.notified_problem {
                             j.notified_problem = true;
-                            first = Some(format!("{} · 받은 부분은 저장됐어요", j.title));
+                            first = Some((disk, format!("{} · 받은 부분은 저장됐어요", j.title)));
                         }
                     });
-                    if let Some(body) = first {
-                        notify(&app, "연결이 끊겨 잠시 멈췄어요", &body);
+                    if !known && error.contains("SID Share 연결이 아님") {
+                        continue;
+                    }
+                    if first.is_some() || !known {
+                        st.log.write(lv, code, format!("받기 중단 · {name}"), error.clone());
+                    }
+                    if let Some((disk, body)) = first {
+                        notify(&app, if disk { "받기 실패" } else { "연결이 끊겨 잠시 멈췄어요" }, &body);
                     }
                 }
             }
@@ -637,22 +974,29 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let handle = app.handle().clone();
             let dir = app.path().app_config_dir()?;
-            let cfg_path = dir.join("config.json");
-            let mut cfg: Config = std::fs::read(&cfg_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            let log = logs::Logger::new(dir.join("logs"));
+            let mut cfg: Config = std::fs::read(dir.join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
             if cfg.id.is_empty() {
                 cfg.id = uuid::Uuid::new_v4().to_string();
             }
             if cfg.name.is_empty() {
                 cfg.name = sidshare_core::this_device_name();
             }
+            log.info("I-APP-001", format!("SID Share v{} 시작 · {} · {}", env!("CARGO_PKG_VERSION"), cfg.name, sidshare_core::this_os()));
 
+            let iface = cfg.iface.as_deref().and_then(|s| s.parse::<Ipv4Addr>().ok()).unwrap_or(Ipv4Addr::UNSPECIFIED);
             let announce = discovery::announce_for(&cfg.id, &cfg.name, DEFAULT_PORT);
-            let (peers, disc_err) = match tauri::async_runtime::block_on(discovery::start(announce, DISCOVERY_PORT, Ipv4Addr::UNSPECIFIED)) {
+            let (peers, disc_err) = match tauri::async_runtime::block_on(discovery::start(announce, DISCOVERY_PORT, iface)) {
                 Ok(t) => (t, None),
-                Err(e) => (discovery::PeerTable::default(), Some(format!("기기 자동 발견을 시작하지 못했어요: {e:#}"))),
+                Err(e) => {
+                    log.err("E-NET-001", "기기 자동 발견 시작 실패", format!("{e:#}"));
+                    (discovery::PeerTable::default(), Some(format!("기기 자동 발견을 시작하지 못했어요: {e:#}")))
+                }
             };
 
             let state = Arc::new(AppState {
@@ -662,13 +1006,29 @@ fn main() {
                     sends: HashMap::new(),
                     requests: Vec::new(),
                     staged: staged_from_args(std::env::args()),
-                    listen_error: disc_err,
+                    listen_error: None,
+                    discovery_error: disc_err,
+                    update: UpdateView { stage: "idle".into(), ..Default::default() },
                 }),
-                cfg_path,
+                dir: dir.clone(),
                 peers,
+                log,
             });
             state.save_cfg(&cfg);
             app.manage(state.clone());
+
+            // 끝나지 않은 보내기 작업 복원 (업데이트 직후면 자동으로 이어 보내기)
+            let saved: Vec<SavedSend> = std::fs::read(dir.join("sends.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            for s in saved {
+                let Ok(addr) = s.addr.parse::<SocketAddr>() else { continue };
+                let msg = if s.auto_resume { "업데이트 후 이어서 보내는 중".to_string() } else { "앱을 다시 켜서 멈춤 · ▶ 눌러 이어서 보내기".to_string() };
+                add_send_job(&state, &s.id, s.peer.clone(), addr, s.paths.iter().map(PathBuf::from).collect(), s.title.clone(), s.files, s.total, s.done, s.warn.clone(), None, "paused", msg);
+                if s.auto_resume {
+                    state.log.info("I-UPD-011", format!("업데이트 후 이어 보내기 · {} → {}", s.title, s.peer));
+                    start_send(handle.clone(), s.id.clone());
+                }
+            }
+            state.save_sends(false);
 
             // 받기 서버
             let (tx, rx) = mpsc::unbounded_channel();
@@ -677,7 +1037,30 @@ fn main() {
             let st2 = state.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = receive::serve(DEFAULT_PORT, tx, book).await {
-                    st2.inner.lock().unwrap().listen_error = Some(format!("{e:#} · 다른 SID Share가 이미 실행 중인지 확인하세요"));
+                    st2.log.err("E-PORT-001", format!("받기 포트 {DEFAULT_PORT}를 열지 못함"), format!("{e:#}"));
+                    st2.inner.lock().unwrap().listen_error = Some(format!("받기 포트 {DEFAULT_PORT}를 열지 못했어요 · 다른 SID Share가 이미 실행 중인지 확인하세요"));
+                }
+            });
+
+            // 기기 수 변화 기록 + 업데이트 확인 (시작 15초 후, 이후 6시간마다)
+            let st4 = state.clone();
+            let h4 = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut last_peers = usize::MAX;
+                let mut tick = 0u64;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    let n = st4.peers.list().len();
+                    if n != last_peers {
+                        st4.log.info("I-NET-001", format!("주변 기기 {n}대"));
+                        last_peers = n;
+                    }
+                    if tick % (6 * 60 * 4) == 0 {
+                        if let Err(e) = check_update_inner(&h4, true).await {
+                            st4.log.warn("W-UPD-001", "업데이트 확인 실패", e);
+                        }
+                    }
+                    tick += 1;
                 }
             });
 
@@ -694,7 +1077,13 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, e| match e.id.as_ref() {
                     "open" => show_main(app),
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        if let Some(st) = app.try_state::<Arc<AppState>>() {
+                            st.save_sends(false);
+                            st.log.info("I-APP-002", "SID Share 종료");
+                        }
+                        app.exit(0)
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, e| {
@@ -704,7 +1093,6 @@ fn main() {
                 })
                 .build(app)?;
 
-            // 트레이 아이콘·툴팁: 전송 중이면 표시
             let st3 = state.clone();
             tauri::async_runtime::spawn(async move {
                 let mut busy_prev = false;
@@ -734,7 +1122,10 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            get_state, send_paths, pause_job, resume_job, remove_job, respond, reveal, set_name, add_manual_peer, free_space
+            get_state, send_paths, pause_job, resume_job, remove_job, respond, reveal, set_name, add_manual_peer, remove_manual_peer, free_space,
+            get_logs, open_log_dir, export_logs, send_logs,
+            net_check, fix_firewall, set_iface, probe, restart_app,
+            check_update, install_update
         ])
         .run(tauri::generate_context!())
         .expect("SID Share 실행 실패");

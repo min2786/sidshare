@@ -90,7 +90,7 @@ async fn main() -> Result<()> {
                         let files: Vec<(String, u64)> = offer.entries.iter().map(|e| (e.path.clone(), e.size)).collect();
                         println!("\n요청: {} ({}) · {}개 파일 · {}", offer.from_name, from.ip(), offer.entries.len(), fmt_bytes(offer.total_bytes));
                         print_groups(&files);
-                        let _ = respond.send(Some(dir.clone()));
+                        let _ = respond.send(Some(receive::AcceptOpts { dest: dir.clone(), skip_identical: true }));
                     }
                     receive::Incoming::Progress { progress, .. } => print_progress(&progress),
                     receive::Incoming::Failed { error, .. } => println!("\n중단: {error}"),

@@ -1,0 +1,59 @@
+name: release
+
+# v로 시작하는 태그를 올리면 (예: v0.2.0) 설치 파일과 자동 업데이트 정보(latest.json)를 Releases에 올린다
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            args: ""
+            rust_target: ""
+          - os: macos-latest
+            args: --target aarch64-apple-darwin
+            rust_target: aarch64-apple-darwin
+          - os: macos-latest
+            args: --target x86_64-apple-darwin
+            rust_target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.os }}-${{ matrix.rust_target }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        with:
+          projectPath: app
+          tauriScript: npx --yes @tauri-apps/cli@2
+          tagName: ${{ github.ref_name }}
+          releaseName: "SID Share ${{ github.ref_name }}"
+          releaseBody: |
+            ## 설치
+            - **Windows**: `SID.Share_..._x64-setup.exe`
+            - **Mac (Apple 실리콘, M1 이후)**: `SID.Share_..._aarch64.dmg`
+            - **Mac (인텔)**: `SID.Share_..._x64.dmg`
+
+            이미 설치돼 있으면 앱이 새 버전을 알려주고, 업데이트 버튼으로 자동 설치돼요.
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true
+          args: ${{ matrix.args }}

@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const MAGIC: &[u8; 8] = b"SIDSHR01";
+pub const MAGIC: &[u8; 8] = b"SIDSHR02";
 pub const MAX_JSON: usize = 256 * 1024 * 1024; // 파일 수십만 개 목록까지 허용
 
 pub const TAG_FILE_START: u8 = 1;
@@ -41,8 +41,26 @@ pub struct Offer {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
     /// `offsets[i]`: i번째 파일을 어디서부터 보낼지 (`SKIP`이면 건너뜀)
-    Accept { offsets: Vec<u64> },
+    Accept {
+        offsets: Vec<u64>,
+        /// 받는 쪽에 같은 이름·크기 파일이 이미 있음: 해시가 같으면 건너뛰고, 다르면 처음부터 보낸다
+        #[serde(default)]
+        verify: Vec<Verify>,
+    },
     Decline { reason: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Verify {
+    pub index: u32,
+    /// BLAKE3 해시 (16진수)
+    pub hash: String,
+}
+
+pub fn hash_file(path: &std::path::Path) -> std::io::Result<String> {
+    let mut h = blake3::Hasher::new();
+    h.update_reader(std::fs::File::open(path)?)?;
+    Ok(h.finalize().to_hex().to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

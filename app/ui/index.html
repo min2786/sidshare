@@ -12,6 +12,9 @@
     <img src="assets/sid-logo.png" alt="sid" class="logo">
     <span class="product">Share</span>
     <div class="grow"></div>
+    <button class="upd-badge" id="upd-badge" hidden>
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>업데이트 <span class="num" id="upd-badge-ver"></span>
+    </button>
     <button class="me" id="me" title="이 PC 이름 바꾸기">
       <span class="dot"></span>
       <span>내 PC · <b id="me-name">-</b> · <span class="num" id="me-ip">-</span></span>
@@ -39,9 +42,12 @@
       <button class="btn dashed" id="manual-open">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>IP로 직접 연결
       </button>
+      <button class="side-link" data-go="net">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1"/></svg>기기가 안 보이나요? 네트워크 진단
+      </button>
     </aside>
 
-    <main class="content">
+    <main class="content view" id="view-main">
       <div class="target">
         <div class="grow">
           <div class="muted sm">보낼 대상</div>
@@ -81,6 +87,59 @@
       <div id="queue" class="queue"></div>
       <div id="queue-empty" class="queue-empty">아직 전송 기록이 없어요</div>
     </main>
+
+    <!-- 로그 -->
+    <section class="page view" id="view-logs" hidden>
+      <div class="page-head">
+        <button class="icon-btn" data-go="main" aria-label="메인으로"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button>
+        <h1>로그</h1>
+        <div class="chips" id="log-filters">
+          <button data-lv="all" class="on">전체 <span class="num" id="lc-all">0</span></button>
+          <button data-lv="err">오류 <span class="num" id="lc-err">0</span></button>
+          <button data-lv="warn">경고 <span class="num" id="lc-warn">0</span></button>
+          <button data-lv="info">정보 <span class="num" id="lc-info">0</span></button>
+        </div>
+        <div class="grow"></div>
+        <button class="btn ghost sm" id="log-open">로그 폴더 열기</button>
+        <button class="btn ghost sm" id="log-export">내보내기 (.txt)</button>
+        <button class="btn dark sm" id="log-send">관리자에게 보내기</button>
+      </div>
+      <div class="log-body">
+        <div class="log-list" id="log-list"></div>
+        <div class="log-detail" id="log-detail"></div>
+      </div>
+    </section>
+
+    <!-- 네트워크 진단 -->
+    <section class="page view" id="view-net" hidden>
+      <div class="page-head">
+        <button class="icon-btn" data-go="main" aria-label="메인으로"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button>
+        <h1>네트워크 진단</h1>
+        <span class="muted sm" id="net-summary"></span>
+        <div class="grow"></div>
+        <button class="btn ghost sm" id="net-recheck">다시 점검</button>
+      </div>
+      <div class="net-body">
+        <div class="net-checks">
+          <h2 class="sec">자동 점검</h2>
+          <div id="net-checks"></div>
+        </div>
+        <div class="net-side">
+          <div class="card">
+            <h2 class="sec">기기 찾기에 쓸 네트워크</h2>
+            <div id="net-ifaces" class="ifaces"></div>
+            <div id="net-restart" class="restart-note" hidden>
+              <span>바꾼 설정은 앱을 다시 시작하면 적용돼요</span>
+              <button class="btn dark sm" id="net-restart-btn">다시 시작</button>
+            </div>
+          </div>
+          <div class="card">
+            <h2 class="sec">IP로 직접 연결한 기기</h2>
+            <div id="net-manual"></div>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
 
   <footer class="statusbar">
@@ -88,6 +147,10 @@
     <span>받는 속도 <b class="num" id="down">0 MB/s</b></span>
     <span id="listen-error" class="err" hidden></span>
     <div class="grow"></div>
+    <button class="log-link" data-go="logs">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 4h14v16H5z"/><path d="M9 9h6M9 13h6M9 17h3"/></svg>로그
+      <span class="err-badge" id="err-badge" hidden>오류 <span class="num" id="err-count">0</span></span>
+    </button>
     <span class="muted">v<span id="ver"></span></span>
   </footer>
 </div>
@@ -116,7 +179,8 @@
       <button class="link" id="req-browse">다른 폴더 찾기…</button>
     </div>
     <div id="req-dirs" class="dirs"></div>
-    <label class="check"><input type="checkbox" id="req-remember"><span id="req-remember-label">이 사람에게 받을 때 이 위치 기억하기</span></label>
+    <label class="check"><input type="checkbox" id="req-skip" checked>이미 있는 같은 파일은 건너뛰기</label>
+    <label class="check tight"><input type="checkbox" id="req-remember"><span id="req-remember-label">이 사람에게 받을 때 이 위치 기억하기</span></label>
     <div class="dialog-actions">
       <button class="btn ghost lg" id="req-decline">거절</button>
       <button class="btn dark lg wide" id="req-accept"><span class="gdot"></span>수락하고 받기</button>
@@ -135,6 +199,28 @@
       <button type="submit" class="btn dark wide">저장</button>
     </div>
   </form>
+</div>
+
+<!-- 업데이트 -->
+<div id="upd" class="overlay" hidden>
+  <div class="dialog upd">
+    <div class="steps" id="upd-steps"></div>
+    <div class="upd-head">
+      <img src="assets/sid-logo.png" alt="sid" class="logo sm-logo"><span class="muted">Share 업데이트</span>
+    </div>
+    <div class="upd-body" id="upd-body"></div>
+    <div class="dialog-actions" id="upd-actions"></div>
+  </div>
+</div>
+
+<!-- 관리자에게 로그 보내기 -->
+<div id="pick-peer" class="overlay" hidden>
+  <div class="dialog small">
+    <h2>로그를 누구에게 보낼까요?</h2>
+    <p class="muted sm">관리자 PC를 고르면 로그 파일이 SID Share로 전송돼요.</p>
+    <div id="pick-peer-list" class="pick-list"></div>
+    <div class="dialog-actions"><button class="btn ghost" id="pick-peer-cancel">취소</button></div>
+  </div>
 </div>
 
 <div id="toast" class="toast" hidden></div>

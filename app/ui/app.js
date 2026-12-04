@@ -67,8 +67,16 @@ function render() {
     $('staged-send').textContent = peer ? `${peer.name}에게 보내기` : '받을 기기를 고르세요';
   }
 
+  // 업데이트 배지·로그 오류 배지
+  const u = state.update;
+  $('upd-badge').hidden = !u.version;
+  $('upd-badge-ver').textContent = u.version ? 'v' + u.version : '';
+  $('err-badge').hidden = !state.unseen_errors;
+  $('err-count').textContent = state.unseen_errors;
+
   renderQueue();
   renderRequest();
+  renderUpdate();
 }
 
 function jobLook(j) {
@@ -145,6 +153,7 @@ function renderRequest() {
     reqDir = r.suggested || null;
     reqExtraDirs = [];
     $('req-remember').checked = false;
+    $('req-skip').checked = true;
     $('req-title').textContent = `${r.from_name} 님이 파일을 보내려고 합니다`;
     $('req-sub').textContent = `${r.from_ip}`;
     $('req-total').textContent = bytes(r.total);
@@ -246,12 +255,12 @@ $('req-browse').onclick = async () => {
 };
 $('req-accept').onclick = async () => {
   if (!reqShown || !reqDir) return;
-  try { await invoke('respond', { id: reqShown, dir: reqDir, remember: $('req-remember').checked }); } catch (e) { toast(String(e)); }
+  try { await invoke('respond', { id: reqShown, dir: reqDir, remember: $('req-remember').checked, skipIdentical: $('req-skip').checked }); } catch (e) { toast(String(e)); }
   reqShown = null; refresh();
 };
 $('req-decline').onclick = async () => {
   if (!reqShown) return;
-  await invoke('respond', { id: reqShown, dir: null, remember: false }).catch(() => {});
+  await invoke('respond', { id: reqShown, dir: null, remember: false, skipIdentical: false }).catch(() => {});
   reqShown = null; refresh();
 };
 
@@ -298,5 +307,216 @@ T.webview.getCurrentWebview().onDragDropEvent((ev) => {
     else { staged.push(...p.paths); render(); toast('받을 기기를 고른 뒤 "보내기"를 누르세요'); }
   }
 });
+
+// ───────── 화면 전환 ─────────
+let view = 'main';
+function go(v) {
+  view = v;
+  for (const id of ['main', 'logs', 'net']) $('view-' + id).hidden = id !== v;
+  if (v === 'logs') loadLogs();
+  if (v === 'net') loadNet();
+}
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-go]'); if (!b) return;
+  go(b.dataset.go);
+});
+
+// ───────── 로그 ─────────
+// 오류 코드별 쉬운 설명과 직접 해결 방법
+const CODES = {
+  'E-DISK-001': { cause: '저장할 드라이브에 남은 공간이 부족해요.', fix: '드라이브 공간을 비우거나, 보낸 사람에게 다시 보내 달라고 한 뒤 다른 저장 위치를 고르세요. 이미 받은 부분은 남아 있어요.' },
+  'E-DISK-002': { cause: '저장 위치에 쓸 권한이 없어요. 읽기 전용 폴더이거나 다른 프로그램이 파일을 쓰고 있을 수 있어요.', fix: '다른 저장 위치를 고르거나, 파일을 열고 있는 프로그램을 닫은 뒤 다시 받으세요.' },
+  'E-PORT-001': { cause: '받기에 쓰는 포트(53317)를 다른 프로그램이 쓰고 있어요. SID Share가 두 번 실행됐을 가능성이 높아요.', fix: '트레이의 SID Share를 모두 종료하고 다시 실행하세요.', act: ['restart', '앱 다시 시작'] },
+  'E-NET-001': { cause: '기기 자동 발견을 시작하지 못했어요. 네트워크가 연결돼 있지 않거나 선택한 네트워크가 사라졌을 수 있어요.', fix: '네트워크 진단에서 사용할 네트워크를 "자동"으로 바꾸고 앱을 다시 시작하세요.', act: ['net', '네트워크 진단 열기'] },
+  'W-NET-002': { cause: '방화벽 규칙을 등록하지 못했어요. 관리자 권한 확인 창에서 취소했을 수 있어요.', fix: '네트워크 진단에서 다시 시도하세요.', act: ['net', '네트워크 진단 열기'] },
+  'W-NET-004': { cause: '상대 PC와 연결이 끊겼어요. 절전 모드, 와이파이 재연결, 상대 앱 종료 등이 원인일 수 있어요.', fix: '다시 연결되면 끊긴 지점부터 자동으로 이어져요. 오래 이어지지 않으면 상대 PC가 켜져 있는지 확인하세요.' },
+  'W-DATA-001': { cause: '받은 데이터 조각이 검증에서 걸렸어요 (네트워크 중 손상).', fix: '해당 지점부터 자동으로 다시 받아요. 자주 반복되면 공유기나 랜선을 확인하세요.' },
+  'W-SEND-002': { cause: '받는 사람이 전송을 거절했어요.', fix: '받는 사람에게 확인한 뒤 다시 보내세요.' },
+  'W-SEQ-002': { cause: '렌더 시퀀스 중간에 빠진 프레임이 있어요. 렌더가 실패했거나 아직 저장되지 않았을 수 있어요.', fix: '렌더 담당자에게 누락 프레임을 다시 렌더해 달라고 하세요.' },
+  'E-SEND-003': { cause: '이어 보낼 원본 파일을 찾지 못했어요. 파일이 옮겨졌거나 지워졌을 수 있어요.', fix: '목록에서 지우고 파일을 다시 보내세요.' },
+  'E-UPD-001': { cause: '업데이트를 내려받거나 설치하지 못했어요.', fix: '인터넷 연결을 확인하고 다시 시도하세요.', act: ['update', '다시 업데이트'] },
+  'W-UPD-001': { cause: '새 버전 확인에 실패했어요. 인터넷이 연결돼 있지 않을 수 있어요 (파일 전송에는 영향 없음).', fix: '인터넷이 연결되면 자동으로 다시 확인해요.' },
+  'E-GEN-001': { cause: '예상하지 못한 오류예요.', fix: '"관리자에게 보내기"로 로그를 전달하세요.' },
+};
+let logs = [];
+let logLv = 'all';
+let logSel = 0;
+async function loadLogs() { logs = await invoke('get_logs'); renderLogs(); refresh(); }
+function renderLogs() {
+  const c = { all: logs.length, err: 0, warn: 0, info: 0 };
+  for (const l of logs) c[l.lv] = (c[l.lv] || 0) + 1;
+  for (const k of Object.keys(c)) { const el = $('lc-' + k); if (el) el.textContent = c[k]; }
+  const list = logs.filter((l) => logLv === 'all' || l.lv === logLv);
+  if (logSel >= list.length) logSel = 0;
+  const LV = { err: '오류', warn: '경고', info: '정보' };
+  $('log-list').innerHTML = list.length ? list.slice(0, 500).map((l, i) => `
+    <button class="log-row ${i === logSel ? 'on' : ''}" data-log="${i}">
+      <span class="lv ${l.lv}">${LV[l.lv]}</span>
+      <span class="grow"><span class="log-msg">${esc(l.msg)}</span><span class="log-meta mono">${esc(l.t)} · ${esc(l.code)}</span></span>
+    </button>`).join('') : '<div class="empty-note">기록이 없어요</div>';
+  const d = list[logSel];
+  if (!d) { $('log-detail').innerHTML = ''; return; }
+  const k = CODES[d.code] || (d.lv === 'info' ? { cause: '정상 동작 기록이에요.', fix: '조치할 내용이 없어요.' } : CODES['E-GEN-001']);
+  $('log-detail').innerHTML = `
+    <div><span class="lv ${d.lv}">${LV[d.lv]}</span> <span class="mono muted sm">${esc(d.code)} · ${esc(d.t)}</span><h2>${esc(d.msg)}</h2></div>
+    <div class="box"><div class="box-label">원인</div><div class="box-text">${esc(k.cause)}</div></div>
+    <div class="box"><div class="box-label">직접 해결</div><div class="box-text">${esc(k.fix)}</div>
+      ${k.act ? `<button class="btn grad sm" style="margin-top:10px" data-logact="${k.act[0]}">${esc(k.act[1])}</button>` : ''}</div>
+    ${d.raw ? `<div class="raw"><div style="display:flex;justify-content:space-between"><span class="box-label" style="color:#C9CDC2">상세 기록</span><button class="link" id="raw-copy">복사</button></div><pre class="mono">${esc(d.raw)}</pre></div>` : ''}`;
+}
+$('log-filters').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-lv]'); if (!b) return;
+  logLv = b.dataset.lv; logSel = 0;
+  for (const x of $('log-filters').children) x.classList.toggle('on', x === b);
+  renderLogs();
+});
+$('log-list').addEventListener('click', (e) => { const b = e.target.closest('[data-log]'); if (!b) return; logSel = +b.dataset.log; renderLogs(); });
+$('log-detail').addEventListener('click', async (e) => {
+  if (e.target.id === 'raw-copy') { await navigator.clipboard.writeText(e.target.closest('.raw').querySelector('pre').textContent).catch(() => {}); toast('복사했어요'); }
+  const a = e.target.closest('[data-logact]')?.dataset.logact;
+  if (a === 'net') go('net');
+  if (a === 'restart') invoke('restart_app');
+  if (a === 'update') startUpdate();
+});
+$('log-open').onclick = () => invoke('open_log_dir');
+$('log-export').onclick = async () => {
+  const name = `SIDShare-log-${(state?.me.name || 'PC').replace(/[^\w-]/g, '_')}.txt`;
+  const p = await invoke('plugin:dialog|save', { options: { defaultPath: name, filters: [{ name: '텍스트', extensions: ['txt'] }] } });
+  if (!p) return;
+  try { await invoke('export_logs', { path: p }); toast('로그를 저장했어요'); } catch (e) { toast(String(e)); }
+};
+$('log-send').onclick = () => {
+  const peers = state?.peers || [];
+  $('pick-peer-list').innerHTML = peers.length ? peers.map((p) => `<button class="peer" data-sendlog="${esc(p.addr)}"><span class="peer-icon">${p.os === 'macos' ? ICON_MAC : ICON_PC}</span><span class="grow"><span class="peer-name" style="display:block">${esc(p.name)}</span><span class="peer-meta" style="display:block">${esc(p.addr.split(':')[0])}</span></span></button>`).join('') : '<div class="empty-note">보낼 수 있는 기기가 없어요</div>';
+  $('pick-peer').hidden = false;
+};
+$('pick-peer-cancel').onclick = () => ($('pick-peer').hidden = true);
+$('pick-peer-list').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-sendlog]'); if (!b) return;
+  const p = state.peers.find((x) => x.addr === b.dataset.sendlog);
+  $('pick-peer').hidden = true;
+  try { await invoke('send_logs', { peerName: p.name, peerAddr: p.addr }); toast(`${p.name}에게 로그를 보내는 중이에요`); go('main'); } catch (err) { toast(String(err)); }
+});
+
+// ───────── 네트워크 진단 ─────────
+let net = null;
+let netIfaceChanged = false;
+const probes = {};
+async function loadNet() {
+  $('net-summary').textContent = '점검 중…';
+  net = await invoke('net_check');
+  renderNet();
+}
+function renderNet() {
+  if (!net) return;
+  const checks = [];
+  if (net.os === 'windows') {
+    checks.push(net.firewall === 'ok'
+      ? { lv: 'ok', title: 'Windows 방화벽', state: '정상', desc: 'SID Share 수신 규칙이 등록돼 있어요.' }
+      : { lv: net.firewall === 'missing' ? 'bad' : 'warn', title: 'Windows 방화벽', state: net.firewall === 'missing' ? '막힘' : '확인 못 함', desc: '수신 규칙이 없어서 다른 PC가 이 PC로 보낼 수 없어요. 관리자 권한 확인 창이 한 번 떠요.', act: ['fw', '규칙 다시 등록'] });
+  } else {
+    checks.push({ lv: 'ok', title: 'macOS 방화벽', state: '안내', desc: '처음 실행할 때 "들어오는 연결 허용" 창에서 허용해야 해요. 시스템 설정 → 네트워크 → 방화벽 → 옵션에서 SID Share가 허용인지 확인하세요.' });
+  }
+  checks.push(net.port_ok
+    ? { lv: 'ok', title: '받기 포트 53317', state: '열림', desc: '다른 PC가 보내는 파일을 받을 수 있어요.' }
+    : { lv: 'bad', title: '받기 포트 53317', state: '사용 불가', desc: (net.port_error || '') + ' SID Share가 두 번 실행됐을 수 있어요.', act: ['restart', '앱 다시 시작'] });
+  if (!net.discovery_ok) checks.push({ lv: 'bad', title: '기기 자동 발견', state: '시작 실패', desc: net.discovery_error || '', act: ['auto', '네트워크 자동으로'] });
+  else if (net.peers > 0) checks.push({ lv: 'ok', title: '기기 자동 발견', state: `정상 · ${net.peers}대`, desc: '같은 네트워크의 SID Share를 자동으로 찾고 있어요.' });
+  else checks.push({ lv: 'warn', title: '기기 자동 발견', state: '찾은 기기 없음', desc: '다른 PC에 SID Share가 켜져 있는데도 안 보이면, 공유기에서 기기끼리 통신을 막는 "AP 격리(무선 격리)" 설정이 켜져 있을 수 있어요. 공유기 설정에서 끄거나, 오른쪽에서 IP로 직접 연결하세요. VPN이 켜져 있으면 꺼 보세요.' });
+  const cur = net.interfaces.find((i) => i.ip === (net.iface || net.current_ip));
+  if (cur) {
+    const map = { wired: ['ok', '유선', '유선으로 연결돼 있어요. 1Gbps 기준 최대 약 110MB/s예요.'], wifi: ['warn', 'Wi-Fi', '와이파이로 연결돼 있어요. 보통 30~100MB/s예요. 대용량을 자주 주고받는 PC는 유선을 권장해요.'], vpn: ['warn', 'VPN·가상 네트워크', '기기 찾기에 VPN·가상 네트워크를 쓰고 있어요. 오른쪽에서 실제 사내 네트워크를 고르세요.'], other: ['ok', '확인됨', ''] };
+    const m = map[cur.kind];
+    checks.push({ lv: m[0], title: '연결 방식', state: m[1], desc: `${cur.name} · ${cur.ip}. ${m[2]}` });
+  }
+  const bad = checks.filter((c) => c.lv !== 'ok').length;
+  $('net-summary').textContent = bad ? `확인이 필요한 항목 ${bad}개` : '모든 항목 정상';
+  const ICON = { ok: '✓', warn: '!', bad: '!' };
+  const COLOR = { ok: 'st-ok', warn: 'st-warn', bad: 'st-err' };
+  $('net-checks').innerHTML = checks.map((c) => `
+    <div class="chk ${c.lv === 'ok' ? '' : c.lv}">
+      <span class="chk-icon ${c.lv}">${ICON[c.lv]}</span>
+      <div class="grow"><div><span class="chk-title">${esc(c.title)}</span><span class="chk-state ${COLOR[c.lv]}">${esc(c.state)}</span></div><div class="chk-desc">${esc(c.desc)}</div></div>
+      ${c.act ? `<button class="btn grad sm" data-netact="${c.act[0]}">${esc(c.act[1])}</button>` : ''}
+    </div>`).join('');
+  const KIND = { wired: '유선', wifi: 'Wi-Fi', vpn: 'VPN·가상', other: '기타' };
+  const opts = [{ ip: null, name: '자동 (추천)', meta: `지금: ${net.current_ip}` }, ...net.interfaces.map((i) => ({ ip: i.ip, name: `${KIND[i.kind]} · ${i.name}`, meta: i.ip + (i.kind === 'vpn' ? ' · 기기 찾기에 사용 안 함 추천' : '') }))];
+  $('net-ifaces').innerHTML = opts.map((o) => {
+    const on = (net.iface || null) === o.ip;
+    return `<button class="dir ${on ? 'on' : ''}" data-iface="${o.ip ?? ''}"><span class="radio"></span><span class="grow"><span class="dir-path" style="display:block;font-size:12.5px">${esc(o.name)}</span><span class="iface-meta mono">${esc(o.meta)}</span></span></button>`;
+  }).join('');
+  $('net-restart').hidden = !netIfaceChanged;
+  const manual = (state?.peers || []).filter((p) => p.manual);
+  $('net-manual').innerHTML = manual.length ? manual.map((p) => {
+    const pr = probes[p.addr];
+    const res = pr == null ? '' : pr.ok ? `<span class="probe st-ok">연결됨 ${pr.ms}ms</span>` : `<span class="probe st-err">${esc(pr.err)}</span>`;
+    return `<div class="manual-row"><span class="grow"><b>${esc(p.name)}</b> <span class="mono muted xs">${esc(p.addr)}</span><br>${res}</span>
+      <button class="btn ghost sm" data-probe="${esc(p.addr)}">연결 테스트</button>
+      <button class="icon-btn" data-unmanual="${esc(p.addr)}" aria-label="삭제" title="삭제"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 2l8 8M10 2L2 10" stroke="currentColor" stroke-width="1.6"/></svg></button></div>`;
+  }).join('') : '<div class="muted sm">없음 · 왼쪽 아래 "IP로 직접 연결"로 추가해요</div>';
+}
+$('net-recheck').onclick = loadNet;
+$('net-checks').addEventListener('click', async (e) => {
+  const a = e.target.closest('[data-netact]')?.dataset.netact; if (!a) return;
+  if (a === 'fw') { try { await invoke('fix_firewall'); toast('방화벽 규칙을 등록했어요'); } catch (err) { toast(String(err)); } loadNet(); }
+  if (a === 'restart') invoke('restart_app');
+  if (a === 'auto') { await invoke('set_iface', { ip: null }); netIfaceChanged = true; loadNet(); }
+});
+$('net-ifaces').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-iface]'); if (!b) return;
+  const ip = b.dataset.iface || null;
+  await invoke('set_iface', { ip }); netIfaceChanged = true; loadNet();
+});
+$('net-restart-btn').onclick = () => invoke('restart_app');
+$('net-manual').addEventListener('click', async (e) => {
+  const p = e.target.closest('[data-probe]')?.dataset.probe;
+  const r = e.target.closest('[data-unmanual]')?.dataset.unmanual;
+  if (p) { probes[p] = null; try { probes[p] = { ok: true, ms: await invoke('probe', { addr: p }) }; } catch (err) { probes[p] = { ok: false, err: String(err) }; } renderNet(); }
+  if (r) { await invoke('remove_manual_peer', { addr: r }); await refresh(); renderNet(); }
+});
+
+// ───────── 업데이트 ─────────
+let updOpen = false;
+$('upd-badge').onclick = () => { updOpen = true; renderUpdate(); };
+async function startUpdate() {
+  updOpen = true;
+  try { await invoke('install_update'); } catch (e) { toast(String(e)); }
+  refresh();
+}
+function renderUpdate() {
+  const u = state?.update;
+  if (!u) return;
+  const busy = ['downloading', 'installing', 'restarting'].includes(u.stage);
+  $('upd').hidden = !(updOpen || busy);
+  if ($('upd').hidden) return;
+  const stepIdx = { idle: 0, error: 0, downloading: 1, installing: 2, restarting: 3 }[u.stage] ?? 0;
+  $('upd-steps').innerHTML = ['업데이트 알림', '내려받기', '설치', '재실행'].map((l, i) => `<div><div class="step-bar ${i < stepIdx ? 'done' : i === stepIdx ? 'cur' : ''}"></div><div class="step-label ${i === stepIdx ? 'cur' : ''}">${l}</div></div>`).join('');
+  const active = (state.jobs || []).filter((j) => ['running', 'connecting', 'retrying'].includes(j.state)).length;
+  let body = '', actions = '';
+  if (u.stage === 'idle' || u.stage === 'error') {
+    body = `<div class="muted sm">현재 v${esc(state.me.version)} → <b class="num" style="color:var(--ink)">v${esc(u.version || '')}</b></div>
+      <h2>${u.stage === 'error' ? '업데이트를 마치지 못했어요' : '새 버전이 준비됐어요'}</h2>
+      ${u.stage === 'error' ? `<div class="box" style="margin-top:12px"><div class="box-text st-err">${esc(u.error)}</div></div>` : ''}
+      ${u.notes ? `<div class="upd-notes">${esc(u.notes)}</div>` : ''}
+      ${active ? `<div class="box" style="margin-top:12px"><div class="box-text">진행 중인 보내기 <b>${active}건</b>은 업데이트 후 끊긴 지점부터 자동으로 이어져요. 받는 중인 전송도 상대가 다시 보내면 이어서 받아요.</div></div>` : ''}`;
+    actions = `<button class="btn ghost lg" id="upd-later">나중에</button><button class="btn dark lg wide" id="upd-go">${u.stage === 'error' ? '다시 시도' : '지금 업데이트'}</button>`;
+  } else if (u.stage === 'downloading') {
+    const pct = u.total ? Math.min(100, (u.got / u.total) * 100) : 0;
+    body = `<div class="muted sm">1/3 단계</div><h2>업데이트 내려받는 중</h2>
+      <div class="upd-bar ${u.total ? '' : 'indet'}"><div style="width:${pct}%"></div></div>
+      <div style="display:flex;justify-content:space-between;margin-top:8px" class="muted sm"><span class="num">${bytes(u.got)}${u.total ? ' / ' + bytes(u.total) : ''}</span><b class="num" style="color:var(--ink)">${u.total ? pct.toFixed(0) + '%' : ''}</b></div>
+      <p class="muted sm" style="margin-top:18px">전송은 계속 진행 중이에요. 내려받기가 끝나면 설치를 시작해요.</p>`;
+  } else if (u.stage === 'installing') {
+    body = `<div class="muted sm">2/3 단계</div><h2>설치하는 중</h2><div class="upd-bar indet"><div></div></div>
+      <p class="sm" style="margin-top:18px">✓ 전송 상태 저장 (이어받기 지점 기록)<br>✓ 파일 서명 확인<br>· 새 버전 적용 중</p>`;
+  } else {
+    body = `<img src="assets/sid-symbol.png" alt="" class="pulse"><div style="text-align:center"><div class="muted sm">3/3 단계</div><h2>SID Share를 다시 시작하는 중</h2><p class="muted sm">잠시 후 자동으로 다시 열려요</p></div>`;
+  }
+  $('upd-body').innerHTML = body;
+  $('upd-actions').innerHTML = actions;
+  $('upd-actions').hidden = !actions;
+  const later = $('upd-later'); if (later) later.onclick = () => { updOpen = false; renderUpdate(); };
+  const goBtn = $('upd-go'); if (goBtn) goBtn.onclick = startUpdate;
+}
 
 loop();

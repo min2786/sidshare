@@ -11,6 +11,7 @@ pub mod receive;
 pub mod scan;
 pub mod send;
 pub mod sequence;
+pub mod tls;
 
 pub const DEFAULT_PORT: u16 = 53317;
 pub const DISCOVERY_PORT: u16 = 53318;
