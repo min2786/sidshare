@@ -1,16 +1,52 @@
 name: release
 
-# v로 시작하는 태그를 올리면 (예: v0.2.0) 설치 파일과 자동 업데이트 정보(latest.json)를 Releases에 올린다
+# 자동 릴리스
+# - main에 올라온 앱 버전(app/src-tauri/tauri.conf.json)에 해당하는 릴리스가 아직 없으면
+#   태그 v<버전>을 만들고 Windows·Mac 설치 파일과 자동 업데이트 정보(latest.json)를 올린다.
+# - 버전이 그대로면 아무것도 하지 않는다.
+# - GitHub 화면에서 태그를 만들어 릴리스해도 같은 방식으로 동작한다.
 on:
   push:
+    branches: [main]
+    paths:
+      - app/src-tauri/tauri.conf.json
+      - .github/workflows/release.yml
     tags: ["v*"]
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      release: ${{ steps.v.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(python3 -c "import json;print(json.load(open('app/src-tauri/tauri.conf.json'))['version'])")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          ASSETS=$(gh api "repos/${{ github.repository }}/releases/tags/v$VERSION" -q '.assets | length' 2>/dev/null || echo 0)
+          if [ "$ASSETS" -gt 0 ]; then
+            echo "v$VERSION 릴리스가 이미 있어요 (파일 $ASSETS개) · 건너뜀"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "v$VERSION 릴리스를 만듭니다"
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
   release:
+    needs: check
+    if: needs.check.outputs.release == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -44,13 +80,13 @@ jobs:
         with:
           projectPath: app
           tauriScript: npx --yes @tauri-apps/cli@2
-          tagName: ${{ github.ref_name }}
-          releaseName: "SID Share ${{ github.ref_name }}"
+          tagName: v__VERSION__
+          releaseName: "SID Share v__VERSION__"
           releaseBody: |
             ## 설치
-            - **Windows**: `SID.Share_..._x64-setup.exe`
-            - **Mac (Apple 실리콘, M1 이후)**: `SID.Share_..._aarch64.dmg`
-            - **Mac (인텔)**: `SID.Share_..._x64.dmg`
+            - **Windows**: `SID.Share_${{ needs.check.outputs.version }}_x64-setup.exe`
+            - **Mac (Apple 실리콘, M1 이후)**: `SID.Share_${{ needs.check.outputs.version }}_aarch64.dmg`
+            - **Mac (인텔)**: `SID.Share_${{ needs.check.outputs.version }}_x64.dmg`
 
             이미 설치돼 있으면 앱이 새 버전을 알려주고, 업데이트 버튼으로 자동 설치돼요.
           releaseDraft: false

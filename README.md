@@ -29,11 +29,14 @@
 - 받기: 요청 창에서 저장 위치를 고르고 수락. 남은 공간이 부족한 위치는 빨간색으로 표시된다.
 - 끊겨도 다시 연결되면 자동으로 이어진다. 앱을 다시 켜도 이어받기 위치를 기억한다.
 
-## 새 버전 배포 (관리자)
+## 새 버전 배포 (자동)
 
-1. `app/src-tauri/tauri.conf.json`과 `app/src-tauri/Cargo.toml`의 version을 올린다.
-2. `git tag v0.3.0 && git push origin v0.3.0`
-3. Actions가 Windows·Mac 설치 파일과 `latest.json`을 Releases에 올린다. 사내 PC의 SID Share가 6시간 안에 알림을 띄운다.
+1. `app/src-tauri/tauri.conf.json`과 `app/src-tauri/Cargo.toml`의 version을 올린다 (예: 0.2.0 → 0.2.1).
+2. main에 올린다.
+3. Actions가 알아서 태그 `v0.2.1`을 만들고 Windows·Mac 설치 파일과 `latest.json`을 Releases에 올린다 (약 15분).
+4. 사내 PC의 SID Share가 6시간 안에 새 버전 알림을 띄운다.
+
+버전을 올리지 않은 커밋은 릴리스를 만들지 않는다.
 
 업데이트 서명키는 저장소 Secrets의 `TAURI_SIGNING_PRIVATE_KEY`에 있다. 키를 잃어버리면 기존 설치본이 새 버전을 받을 수 없으니 따로 보관한다.
 
