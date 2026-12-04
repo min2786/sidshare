@@ -24,3 +24,6 @@ local-ip-address = "0.6"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"

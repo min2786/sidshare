@@ -4,6 +4,7 @@
 
 mod logs;
 mod net;
+mod shellmenu;
 
 use serde::{Deserialize, Serialize};
 use sidshare_core::{discovery, protocol::Offer, receive, scan, send, sequence, Progress, DEFAULT_PORT, DISCOVERY_PORT};
@@ -226,6 +227,8 @@ struct Inner {
     update: UpdateView,
     blocked_by_old: Option<String>,
     open_view: Option<String>,
+    /// 탐색기 "바로 보내기" 요청 모으기: 주소 → (이름, 파일들, 마지막 요청 시각)
+    direct: HashMap<String, (String, Vec<String>, Instant)>,
 }
 
 struct AppState {
@@ -1181,12 +1184,35 @@ fn request_view(st: &AppState, offer: &Offer, from: SocketAddr) -> RequestView {
 // ───────────────────────── 시작 ─────────────────────────
 
 fn staged_from_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> {
+    let args: Vec<String> = args.into_iter().collect();
+    if shellmenu::parse_send_to(&args).is_some() {
+        return Vec::new();
+    }
     args.into_iter().skip(1).filter(|a| !a.starts_with('-') && std::path::Path::new(a).exists()).collect()
+}
+
+/// 탐색기 "바로 보내기"로 들어온 요청: 잠깐 모았다가(여러 파일 선택) 한 번에 보낸다
+fn queue_direct(st: &AppState, args: &[String]) -> bool {
+    let Some((addr, name, files)) = shellmenu::parse_send_to(args) else { return false };
+    let mut g = st.inner.lock().unwrap();
+    let e = g.direct.entry(addr).or_insert_with(|| (name, Vec::new(), Instant::now()));
+    for f in files {
+        if !e.1.contains(&f) {
+            e.1.push(f);
+        }
+    }
+    e.2 = Instant::now();
+    true
 }
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if let Some(st) = app.try_state::<Arc<AppState>>() {
+                if queue_direct(&st, &argv) {
+                    return; // 창을 열지 않고 바로 보내기
+                }
+            }
             let paths = staged_from_args(argv);
             if !paths.is_empty() {
                 if let Some(st) = app.try_state::<Arc<AppState>>() {
@@ -1239,6 +1265,7 @@ fn main() {
                     update: UpdateView { stage: "idle".into(), ..Default::default() },
                     blocked_by_old: None,
                     open_view: None,
+                    direct: HashMap::new(),
                 }),
                 dir: dir.clone(),
                 peers,
@@ -1246,6 +1273,34 @@ fn main() {
             });
             state.save_cfg(&cfg);
             app.manage(state.clone());
+            let start_args: Vec<String> = std::env::args().collect();
+            queue_direct(&state, &start_args);
+
+            // 탐색기 "바로 보내기" 요청 처리: 마지막 요청 후 0.7초 동안 더 없으면 묶어서 보낸다
+            let st6 = state.clone();
+            let h6 = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let ready: Vec<(String, String, Vec<String>)> = {
+                        let mut g = st6.inner.lock().unwrap();
+                        let keys: Vec<String> = g.direct.iter().filter(|(_, v)| v.2.elapsed() > Duration::from_millis(700)).map(|(k, _)| k.clone()).collect();
+                        keys.into_iter().filter_map(|k| g.direct.remove(&k).map(|v| (k, v.0, v.1))).collect()
+                    };
+                    for (addr, name, files) in ready {
+                        let first = std::path::Path::new(&files[0]).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let what = if files.len() > 1 { format!("{first} 외 {}개", files.len() - 1) } else { first };
+                        st6.log.info("I-SEND-005", format!("탐색기에서 바로 보내기 · {what} → {name}"));
+                        match send_paths(h6.clone(), name.clone(), addr, files).await {
+                            Ok(_) => notify(&h6, &format!("{name} 님에게 보내는 중"), &format!("{what} · 상대가 수락하면 시작해요")),
+                            Err(e) => {
+                                notify(&h6, "보내지 못했어요", &format!("{name} · {e}"));
+                                show_main(&h6);
+                            }
+                        }
+                    }
+                }
+            });
 
             // 끝나지 않은 보내기 작업 복원 (업데이트 직후면 자동으로 이어 보내기)
             let saved: Vec<SavedSend> = std::fs::read(dir.join("sends.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -1359,8 +1414,34 @@ fn main() {
             tauri::async_runtime::spawn(async move {
                 let mut busy_prev = false;
                 let mut upd_prev: Option<String> = None;
+                let mut menu_prev: Option<Vec<shellmenu::MenuPeer>> = None;
                 loop {
                     tokio::time::sleep(Duration::from_secs(1)).await;
+                    // 탐색기 오른쪽 클릭 "바로 보내기" 하위 메뉴를 주변 기기로 갱신
+                    let mut menu: Vec<shellmenu::MenuPeer> = st3
+                        .peers
+                        .list()
+                        .into_iter()
+                        .map(|p| shellmenu::MenuPeer {
+                            usable: p.compatible(),
+                            meta: match p.os.as_str() { "macos" => "Mac".into(), "windows" => "Windows".into(), o => o.to_string() },
+                            name: p.name,
+                            addr: p.addr.to_string(),
+                        })
+                        .collect();
+                    {
+                        let g = st3.inner.lock().unwrap();
+                        for m in &g.cfg.manual_peers {
+                            if !menu.iter().any(|p| p.addr == m.addr) {
+                                menu.push(shellmenu::MenuPeer { name: m.name.clone(), addr: m.addr.clone(), meta: "IP 직접".into(), usable: true });
+                            }
+                        }
+                    }
+                    if menu_prev.as_ref() != Some(&menu) {
+                        let m2 = menu.clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || shellmenu::write(&m2)).await;
+                        menu_prev = Some(menu);
+                    }
                     // 새 버전이 있으면 메뉴의 버전 줄에 표시
                     let upd = st3.inner.lock().unwrap().update.version.clone();
                     if upd != upd_prev {
