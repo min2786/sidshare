@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SID Share</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <img src="assets/sid-logo.png" alt="sid" class="logo">
+    <span class="product">Share</span>
+    <div class="grow"></div>
+    <button class="me" id="me" title="이 PC 이름 바꾸기">
+      <span class="dot"></span>
+      <span>내 PC · <b id="me-name">-</b> · <span class="num" id="me-ip">-</span></span>
+    </button>
+  </header>
+
+  <div class="body">
+    <aside class="sidebar">
+      <div class="side-head">
+        <span>주변 기기 <span class="num" id="peer-count">0</span></span>
+      </div>
+      <div id="peers" class="peers"></div>
+      <div id="peers-empty" class="peers-empty" hidden>
+        같은 네트워크의 SID Share를 찾는 중이에요.<br>한참 지나도 안 보이면 IP로 직접 연결하세요.
+      </div>
+      <div class="grow"></div>
+      <form id="manual-form" class="manual" hidden>
+        <input id="manual-name" placeholder="이름 (선택)" autocomplete="off">
+        <input id="manual-addr" placeholder="IP 주소 (예: 192.168.0.31)" autocomplete="off" required>
+        <div class="row">
+          <button type="button" class="btn ghost sm" id="manual-cancel">취소</button>
+          <button type="submit" class="btn dark sm">추가</button>
+        </div>
+      </form>
+      <button class="btn dashed" id="manual-open">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>IP로 직접 연결
+      </button>
+    </aside>
+
+    <main class="content">
+      <div class="target">
+        <div class="grow">
+          <div class="muted sm">보낼 대상</div>
+          <h1 id="target-name">기기를 선택하세요</h1>
+        </div>
+        <button class="btn ghost" id="pick-folder">폴더 보내기</button>
+        <button class="btn dark" id="pick-files">파일 보내기</button>
+      </div>
+
+      <div id="staged" class="staged" hidden>
+        <div class="grow">
+          <b>보낼 항목 <span class="num" id="staged-count">0</span>개</b>
+          <div class="muted sm" id="staged-names"></div>
+        </div>
+        <button class="btn ghost sm" id="staged-clear">취소</button>
+        <button class="btn grad sm" id="staged-send">보내기</button>
+      </div>
+
+      <div id="drop" class="drop">
+        <div class="drop-icon">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 16V4M6 10l6-6 6 6"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>
+        </div>
+        <div>
+          <div class="drop-title" id="drop-title">파일·폴더를 여기에 끌어다 놓으세요</div>
+          <div class="muted sm">렌더 시퀀스는 자동으로 묶어서 보내고, 끊기면 이어서 보냅니다</div>
+        </div>
+      </div>
+
+      <div class="queue-head">
+        <h2>전송 대기열</h2>
+        <div class="tabs" id="tabs">
+          <button data-tab="all" class="on">전체 <span class="num" id="cnt-all">0</span></button>
+          <button data-tab="active">진행 중 <span class="num" id="cnt-active">0</span></button>
+          <button data-tab="done">완료 <span class="num" id="cnt-done">0</span></button>
+        </div>
+      </div>
+      <div id="queue" class="queue"></div>
+      <div id="queue-empty" class="queue-empty">아직 전송 기록이 없어요</div>
+    </main>
+  </div>
+
+  <footer class="statusbar">
+    <span>보내는 속도 <b class="num" id="up">0 MB/s</b></span>
+    <span>받는 속도 <b class="num" id="down">0 MB/s</b></span>
+    <span id="listen-error" class="err" hidden></span>
+    <div class="grow"></div>
+    <span class="muted">v<span id="ver"></span></span>
+  </footer>
+</div>
+
+<!-- 받기 요청 -->
+<div id="req" class="overlay" hidden>
+  <div class="dialog">
+    <div class="grad-line"></div>
+    <div class="req-head">
+      <div class="req-icon">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#2B2D2F" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M9 20h6M12 16v4"/></svg>
+      </div>
+      <div>
+        <h2 id="req-title">-</h2>
+        <div class="muted sm" id="req-sub">-</div>
+      </div>
+    </div>
+    <div class="stats">
+      <div><div class="muted xs">총 용량</div><div class="num big" id="req-total">-</div></div>
+      <div><div class="muted xs">파일 수</div><div class="num big" id="req-files">-</div></div>
+      <div><div class="muted xs">더 있는 요청</div><div class="num big" id="req-more">0</div></div>
+    </div>
+    <div class="groups" id="req-groups"></div>
+    <div class="where-head">
+      <h3>어디에 저장할까요?</h3>
+      <button class="link" id="req-browse">다른 폴더 찾기…</button>
+    </div>
+    <div id="req-dirs" class="dirs"></div>
+    <label class="check"><input type="checkbox" id="req-remember"><span id="req-remember-label">이 사람에게 받을 때 이 위치 기억하기</span></label>
+    <div class="dialog-actions">
+      <button class="btn ghost lg" id="req-decline">거절</button>
+      <button class="btn dark lg wide" id="req-accept"><span class="gdot"></span>수락하고 받기</button>
+    </div>
+  </div>
+</div>
+
+<!-- 이름 바꾸기 -->
+<div id="rename" class="overlay" hidden>
+  <form class="dialog small" id="rename-form">
+    <h2>이 PC 이름</h2>
+    <p class="muted sm">다른 사람의 기기 목록에 이 이름으로 보여요. 바꾼 이름은 앱을 다시 켜면 적용돼요.</p>
+    <input id="rename-input" maxlength="40" required>
+    <div class="dialog-actions">
+      <button type="button" class="btn ghost" id="rename-cancel">취소</button>
+      <button type="submit" class="btn dark wide">저장</button>
+    </div>
+  </form>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

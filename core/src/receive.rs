@@ -21,18 +21,49 @@ use tokio::sync::{mpsc, oneshot};
 
 pub enum Incoming {
     /// 새 전송 요청. `respond`로 저장 폴더(수락) 또는 None(거절)을 보낸다.
-    Request { offer: Offer, from: SocketAddr, resuming: bool, respond: oneshot::Sender<Option<PathBuf>> },
+    Request { offer: Offer, from: SocketAddr, respond: oneshot::Sender<Option<PathBuf>> },
+    /// 이전에 수락한 작업이 다시 연결되어 묻지 않고 이어받기 시작
+    Resumed { offer: Offer, dest: PathBuf },
     Progress { job_id: String, progress: Progress },
     Failed { job_id: String, error: String },
 }
 
 /// 이전에 수락한 작업은 다시 묻지 않고 같은 폴더로 이어받는다.
+/// 파일을 지정하면 프로그램을 다시 켜도 기억한다.
 #[derive(Clone, Default)]
-pub struct ResumeBook(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, PathBuf>>>);
+pub struct ResumeBook {
+    map: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, PathBuf>>>,
+    file: Option<PathBuf>,
+}
 
-pub async fn serve(port: u16, events: mpsc::UnboundedSender<Incoming>) -> Result<()> {
+impl ResumeBook {
+    pub fn with_file(file: PathBuf) -> Self {
+        let map = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Self { map: std::sync::Arc::new(std::sync::Mutex::new(map)), file: Some(file) }
+    }
+    pub fn get(&self, job: &str) -> Option<PathBuf> {
+        self.map.lock().unwrap().get(job).cloned()
+    }
+    fn update(&self, f: impl FnOnce(&mut std::collections::HashMap<String, PathBuf>)) {
+        let mut m = self.map.lock().unwrap();
+        f(&mut m);
+        if let Some(file) = &self.file {
+            if let Some(p) = file.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            let _ = std::fs::write(file, serde_json::to_vec(&*m).unwrap_or_default());
+        }
+    }
+    pub fn insert(&self, job: &str, dest: PathBuf) {
+        self.update(|m| { m.insert(job.to_string(), dest); });
+    }
+    pub fn remove(&self, job: &str) {
+        self.update(|m| { m.remove(job); });
+    }
+}
+
+pub async fn serve(port: u16, events: mpsc::UnboundedSender<Incoming>, book: ResumeBook) -> Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port)).await.with_context(|| format!("포트 {port}를 열 수 없음"))?;
-    let book = ResumeBook::default();
     loop {
         let (sock, from) = listener.accept().await?;
         let ev = events.clone();
@@ -107,12 +138,15 @@ async fn handle(
     *job_id_out = offer.job_id.clone();
     let paths: Vec<PathBuf> = offer.entries.iter().map(|e| sanitize_rel_path(&e.path)).collect::<Result<_>>()?;
 
-    let known = book.0.lock().unwrap().get(&offer.job_id).cloned();
+    let known = book.get(&offer.job_id);
     let dest = match known {
-        Some(d) => Some(d),
+        Some(d) => {
+            let _ = ev.send(Incoming::Resumed { offer: offer.clone(), dest: d.clone() });
+            Some(d)
+        }
         None => {
             let (tx, rx) = oneshot::channel();
-            let _ = ev.send(Incoming::Request { offer: offer.clone(), from, resuming: false, respond: tx });
+            let _ = ev.send(Incoming::Request { offer: offer.clone(), from, respond: tx });
             rx.await.unwrap_or(None)
         }
     };
@@ -120,7 +154,7 @@ async fn handle(
         write_json(&mut wr, &Reply::Decline { reason: "받는 사람이 거절함".into() }).await?;
         return Ok(());
     };
-    book.0.lock().unwrap().insert(offer.job_id.clone(), dest.clone());
+    book.insert(&offer.job_id, dest.clone());
 
     let abs: Vec<PathBuf> = paths.iter().map(|p| dest.join(p)).collect();
     let offsets = load_offsets(&dest, &offer, &abs);
@@ -187,7 +221,7 @@ async fn handle(
         (Ok(()), Ok(true)) => {
             let _ = std::fs::remove_file(state_path(&dest, &offer.job_id));
             let _ = std::fs::remove_dir(dest.join(".sidshare"));
-            book.0.lock().unwrap().remove(&offer.job_id);
+            book.remove(&offer.job_id);
             write_json(&mut wr, &Done { ok: true, message: String::new() }).await?;
             let _ = ev.send(Incoming::Progress { job_id: offer.job_id.clone(), progress: Progress::Finished { bytes: total, secs: started.elapsed().as_secs_f64() } });
             Ok(())

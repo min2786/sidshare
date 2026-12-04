@@ -7,7 +7,49 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
+  # 설치 프로그램: Windows(.exe), macOS(.dmg)
+  app:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows
+            args: ""
+            bundle: target/release/bundle/nsis/*.exe
+          - os: macos-latest
+            name: macos-apple-silicon
+            args: --target aarch64-apple-darwin
+            bundle: target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          - os: macos-latest
+            name: macos-intel
+            args: --target x86_64-apple-darwin
+            bundle: target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.name == 'macos-intel' && 'x86_64-apple-darwin' || matrix.name == 'macos-apple-silicon' && 'aarch64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 엔진 테스트
+        if: matrix.name != 'macos-intel'
+        run: cargo test --release -p sidshare-core
+      - name: 설치 프로그램 빌드
+        working-directory: app
+        run: npx --yes @tauri-apps/cli@2 build ${{ matrix.args }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SIDShare-${{ matrix.name }}
+          path: ${{ matrix.bundle }}
+
+  # 명령줄 도구 (테스트용)
+  cli:
     strategy:
       fail-fast: false
       matrix:
@@ -18,9 +60,6 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             bin: sidshare
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            bin: sidshare
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -28,10 +67,8 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release
-        if: matrix.target != 'x86_64-apple-darwin'
-      - run: cargo build --release --target ${{ matrix.target }}
+      - run: cargo build --release -p sidshare --target ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         with:
-          name: sidshare-${{ matrix.target }}
+          name: sidshare-cli-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/${{ matrix.bin }}

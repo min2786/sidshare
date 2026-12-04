@@ -1,3 +1,4 @@
 target/
 *.sidpart
 .sidshare/
+app/src-tauri/gen/

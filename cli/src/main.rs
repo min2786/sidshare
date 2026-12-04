@@ -78,7 +78,7 @@ async fn main() -> Result<()> {
             let (tx, mut rx) = mpsc::unbounded_channel();
             let port = cli.port;
             tokio::spawn(async move {
-                if let Err(e) = receive::serve(port, tx).await {
+                if let Err(e) = receive::serve(port, tx, receive::ResumeBook::default()).await {
                     eprintln!("받기 서버 오류: {e:#}");
                     std::process::exit(1);
                 }
@@ -94,6 +94,7 @@ async fn main() -> Result<()> {
                     }
                     receive::Incoming::Progress { progress, .. } => print_progress(&progress),
                     receive::Incoming::Failed { error, .. } => println!("\n중단: {error}"),
+                    receive::Incoming::Resumed { offer, .. } => println!("\n이어받기: {}", offer.from_name),
                 }
             }
         }
