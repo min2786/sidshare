@@ -108,6 +108,19 @@ struct PeerView {
     os: String,
     addr: String,
     manual: bool,
+    /// 상대 앱 버전 ("" = 모름: IP 직접 연결)
+    ver: String,
+    /// ok | peer_old | me_old | unknown
+    compat: &'static str,
+}
+
+fn compat_of(pv: u32) -> &'static str {
+    use std::cmp::Ordering::*;
+    match pv.cmp(&sidshare_core::PROTOCOL) {
+        Equal => "ok",
+        Less => "peer_old",
+        Greater => "me_old",
+    }
 }
 
 #[derive(Serialize)]
@@ -139,6 +152,10 @@ struct Snapshot {
     listen_error: Option<String>,
     unseen_errors: usize,
     update: UpdateView,
+    /// 이 PC보다 새 버전을 쓰는 PC의 버전 (가장 높은 것)
+    newest_peer: Option<String>,
+    /// 이 PC가 옛 버전이라 막힌 적이 있으면 상대 버전
+    blocked_by_old: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -169,6 +186,7 @@ struct Inner {
     listen_error: Option<String>,
     discovery_error: Option<String>,
     update: UpdateView,
+    blocked_by_old: Option<String>,
 }
 
 struct AppState {
@@ -195,7 +213,7 @@ impl AppState {
         let list: Vec<SavedSend> = g
             .jobs
             .iter()
-            .filter(|j| j.kind == "send" && !matches!(j.state, "done" | "declined"))
+            .filter(|j| j.kind == "send" && !matches!(j.state, "done" | "declined" | "incompatible"))
             .filter_map(|j| {
                 let c = g.sends.get(&j.id)?;
                 Some(SavedSend {
@@ -306,7 +324,7 @@ async fn build_job(st: &AppState, id: &str, paths: Vec<PathBuf>) -> Result<(send
         let g = st.inner.lock().unwrap();
         (g.cfg.id.clone(), g.cfg.name.clone())
     };
-    Ok((send::SendJob { job_id: id.to_string(), from_id: me_id, from_name: me_name, items }, files))
+    Ok((send::SendJob { app_version: env!("CARGO_PKG_VERSION").into(), job_id: id.to_string(), from_id: me_id, from_name: me_name, items }, files))
 }
 
 fn start_send(app: AppHandle, id: String) {
@@ -420,6 +438,25 @@ fn run_send(app: AppHandle, st: Arc<AppState>, id: String, job: Arc<send::SendJo
     let id2 = id.clone();
     let handle = tauri::async_runtime::spawn(async move {
         if let Err(e) = send::send_with_retry(addr, &job, tx, 0).await {
+            if let Some(inc) = e.downcast_ref::<send::Incompatible>() {
+                let inc = inc.clone();
+                let msg = inc.to_string();
+                let mut title = String::new();
+                st2.with_job(&id2, |j| {
+                    j.state = "incompatible";
+                    j.speed = 0.0;
+                    j.message = msg.clone();
+                    title = format!("{} → {}", j.title, j.peer);
+                });
+                if !inc.peer_older {
+                    st2.inner.lock().unwrap().blocked_by_old = Some(inc.peer_version.clone().unwrap_or_default());
+                    let _ = check_update_inner(&app2, false).await;
+                }
+                st2.log.warn("W-VER-001", format!("버전이 달라 보내지 못함 · {title}"), msg.clone());
+                st2.save_sends(false);
+                notify(&app2, if inc.peer_older { "상대 PC 업데이트가 필요해요" } else { "SID Share를 업데이트해 주세요" }, &msg);
+                return;
+            }
             let declined = e.downcast_ref::<send::Fatal>().is_some();
             let msg = format!("{e:#}");
             let mut title = String::new();
@@ -459,13 +496,20 @@ fn get_state(st: State<Arc<AppState>>) -> Snapshot {
     let staged = std::mem::take(&mut g.staged);
     let mut peers: Vec<PeerView> = peers_live
         .into_iter()
-        .map(|p| PeerView { id: p.id, name: p.name, os: p.os, addr: p.addr.to_string(), manual: false })
+        .map(|p| PeerView { compat: compat_of(p.pv), id: p.id, name: p.name, os: p.os, addr: p.addr.to_string(), manual: false, ver: p.ver })
         .collect();
     for m in &g.cfg.manual_peers {
         if !peers.iter().any(|p| p.addr == m.addr) {
-            peers.push(PeerView { id: format!("manual:{}", m.addr), name: m.name.clone(), os: "manual".into(), addr: m.addr.clone(), manual: true });
+            peers.push(PeerView { id: format!("manual:{}", m.addr), name: m.name.clone(), os: "manual".into(), addr: m.addr.clone(), manual: true, ver: String::new(), compat: "unknown" });
         }
     }
+    // 같은 네트워크에 이 PC보다 새 버전을 쓰는 PC가 있으면 업데이트 권유
+    let mine = env!("CARGO_PKG_VERSION");
+    let newest_peer = peers
+        .iter()
+        .filter(|p| !p.ver.is_empty() && p.ver != "0.1.x" && sidshare_core::version_cmp(&p.ver, mine).is_gt())
+        .map(|p| p.ver.clone())
+        .max_by(|a, b| sidshare_core::version_cmp(a, b));
     let ip = g.cfg.iface.clone().unwrap_or_else(|| local_ip_address::local_ip().map(|i| i.to_string()).unwrap_or_else(|_| "-".into()));
     Snapshot {
         me: MeView { name: g.cfg.name.clone(), ip, port: DEFAULT_PORT, version: env!("CARGO_PKG_VERSION").into(), os: sidshare_core::this_os() },
@@ -477,6 +521,8 @@ fn get_state(st: State<Arc<AppState>>) -> Snapshot {
         listen_error: g.listen_error.clone().or_else(|| g.discovery_error.clone()),
         unseen_errors: unseen,
         update: g.update.clone(),
+        newest_peer,
+        blocked_by_old: g.blocked_by_old.clone(),
     }
 }
 
@@ -484,6 +530,11 @@ fn get_state(st: State<Arc<AppState>>) -> Snapshot {
 async fn send_paths(app: AppHandle, peer_name: String, peer_addr: String, paths: Vec<String>) -> Result<String, String> {
     let st = app_state(&app);
     let addr: SocketAddr = peer_addr.parse().map_err(|_| "받는 기기 주소가 올바르지 않아요".to_string())?;
+    if let Some(p) = st.peers.list().into_iter().find(|p| p.addr == addr) {
+        if !p.compatible() {
+            return Err(send::Incompatible { peer_version: Some(p.ver.clone()), peer_older: p.pv < sidshare_core::PROTOCOL }.to_string());
+        }
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let inputs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
     let (job, files) = build_job(&st, &id, inputs.clone()).await?;
@@ -575,6 +626,11 @@ fn respond(app: AppHandle, id: String, dir: Option<String>, remember: bool, skip
 #[tauri::command]
 fn reveal(app: AppHandle, path: String) {
     let _ = app.opener().reveal_item_in_dir(&path).or_else(|_| app.opener().open_path(&path, None::<&str>));
+}
+
+#[tauri::command]
+fn open_releases(app: AppHandle) {
+    let _ = app.opener().open_url("https://github.com/min2786/sidshare/releases/latest", None::<&str>);
 }
 
 #[tauri::command]
@@ -902,6 +958,18 @@ fn handle_incoming(app: AppHandle, mut rx: mpsc::UnboundedReceiver<receive::Inco
                     }
                     _ => {}
                 },
+                receive::Incoming::Incompatible { from_name, from, sender_version, sender_older } => {
+                    let v = if sender_version.is_empty() { "옛 버전".to_string() } else { format!("v{sender_version}") };
+                    let (title, body) = if sender_older {
+                        (format!("{from_name} 님의 SID Share 업데이트가 필요해요"), format!("{from_name} 님({v})이 파일을 보내려 했지만 버전이 달라 받을 수 없었어요. 그 PC에서 SID Share를 업데이트하도록 알려주세요."))
+                    } else {
+                        st.inner.lock().unwrap().blocked_by_old = Some(sender_version.clone());
+                        let _ = check_update_inner(&app, false).await;
+                        ("SID Share를 업데이트해 주세요".to_string(), format!("{from_name} 님({v})이 파일을 보내려 했지만 이 PC가 옛 버전이라 받을 수 없었어요."))
+                    };
+                    st.log.warn("W-VER-002", format!("버전이 달라 받지 못함 · {from_name} ({}) {v}", from.ip()), body.clone());
+                    notify(&app, &title, &body);
+                }
                 receive::Incoming::Failed { job_id, error } => {
                     let (lv, code) = logs::classify(&error);
                     let mut first = None;
@@ -990,7 +1058,8 @@ fn main() {
             log.info("I-APP-001", format!("SID Share v{} 시작 · {} · {}", env!("CARGO_PKG_VERSION"), cfg.name, sidshare_core::this_os()));
 
             let iface = cfg.iface.as_deref().and_then(|s| s.parse::<Ipv4Addr>().ok()).unwrap_or(Ipv4Addr::UNSPECIFIED);
-            let announce = discovery::announce_for(&cfg.id, &cfg.name, DEFAULT_PORT);
+            receive::set_app_version(env!("CARGO_PKG_VERSION"));
+            let announce = discovery::announce_for(&cfg.id, &cfg.name, DEFAULT_PORT, env!("CARGO_PKG_VERSION"));
             let (peers, disc_err) = match tauri::async_runtime::block_on(discovery::start(announce, DISCOVERY_PORT, iface)) {
                 Ok(t) => (t, None),
                 Err(e) => {
@@ -1009,6 +1078,7 @@ fn main() {
                     listen_error: None,
                     discovery_error: disc_err,
                     update: UpdateView { stage: "idle".into(), ..Default::default() },
+                    blocked_by_old: None,
                 }),
                 dir: dir.clone(),
                 peers,
@@ -1125,7 +1195,7 @@ fn main() {
             get_state, send_paths, pause_job, resume_job, remove_job, respond, reveal, set_name, add_manual_peer, remove_manual_peer, free_space,
             get_logs, open_log_dir, export_logs, send_logs,
             net_check, fix_firewall, set_iface, probe, restart_app,
-            check_update, install_update
+            check_update, install_update, open_releases
         ])
         .run(tauri::generate_context!())
         .expect("SID Share 실행 실패");

@@ -61,7 +61,7 @@ async fn main() -> Result<()> {
 
     match cli.cmd {
         Cmd::Peers => {
-            let t = discovery::start(discovery::announce_for(&id, &name, cli.port), cli.discovery_port, Ipv4Addr::UNSPECIFIED).await?;
+            let t = discovery::start(discovery::announce_for(&id, &name, cli.port, env!("CARGO_PKG_VERSION")), cli.discovery_port, Ipv4Addr::UNSPECIFIED).await?;
             println!("주변 기기를 찾는 중… (3초)");
             tokio::time::sleep(Duration::from_secs(3)).await;
             let peers = t.list();
@@ -69,12 +69,12 @@ async fn main() -> Result<()> {
                 println!("찾은 기기 없음. 방화벽이나 공유기 설정을 확인하세요.");
             }
             for p in peers {
-                println!("{:<24} {:<8} {}", p.name, p.os, p.addr);
+                println!("{:<24} {:<8} {:<22} v{}{}", p.name, p.os, p.addr, p.ver, if p.compatible() { "" } else { "  (버전 달라 전송 불가)" });
             }
         }
         Cmd::Listen { dir } => {
             std::fs::create_dir_all(&dir)?;
-            let _t = discovery::start(discovery::announce_for(&id, &name, cli.port), cli.discovery_port, Ipv4Addr::UNSPECIFIED).await?;
+            let _t = discovery::start(discovery::announce_for(&id, &name, cli.port, env!("CARGO_PKG_VERSION")), cli.discovery_port, Ipv4Addr::UNSPECIFIED).await?;
             let (tx, mut rx) = mpsc::unbounded_channel();
             let port = cli.port;
             tokio::spawn(async move {
@@ -95,6 +95,7 @@ async fn main() -> Result<()> {
                     receive::Incoming::Progress { progress, .. } => print_progress(&progress),
                     receive::Incoming::Failed { error, .. } => println!("\n중단: {error}"),
                     receive::Incoming::Resumed { offer, .. } => println!("\n이어받기: {}", offer.from_name),
+                    receive::Incoming::Incompatible { from_name, sender_version, .. } => println!("\n버전이 달라 거절: {from_name} (v{sender_version})"),
                 }
             }
         }
@@ -105,7 +106,7 @@ async fn main() -> Result<()> {
             let addr: SocketAddr = match to.parse() {
                 Ok(a) => a,
                 Err(_) => {
-                    let t = discovery::start(discovery::announce_for(&id, &name, cli.port), cli.discovery_port, Ipv4Addr::UNSPECIFIED).await?;
+                    let t = discovery::start(discovery::announce_for(&id, &name, cli.port, env!("CARGO_PKG_VERSION")), cli.discovery_port, Ipv4Addr::UNSPECIFIED).await?;
                     let mut found = None;
                     for _ in 0..12 {
                         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -119,6 +120,7 @@ async fn main() -> Result<()> {
             println!("보낼 항목 · {}개 파일 · {}", items.len(), fmt_bytes(files.iter().map(|f| f.1).sum()));
             print_groups(&files);
             let job = send::SendJob {
+                app_version: env!("CARGO_PKG_VERSION").into(),
                 job_id: job_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
                 from_id: id,
                 from_name: name,

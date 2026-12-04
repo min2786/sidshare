@@ -20,6 +20,12 @@ pub struct Announce {
     pub name: String,
     pub os: String,
     pub port: u16,
+    /// 앱 버전 (v0.1.x는 보내지 않음)
+    #[serde(default)]
+    pub ver: String,
+    /// 전송 프로토콜 버전 (v0.1.x는 보내지 않음 = 1)
+    #[serde(default)]
+    pub pv: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +35,17 @@ pub struct Peer {
     pub os: String,
     pub addr: SocketAddr,
     pub last_seen: Instant,
+    /// 상대 앱 버전 ("0.1.x" = 버전을 알리지 않는 옛 버전)
+    pub ver: String,
+    /// 상대 전송 프로토콜 버전
+    pub pv: u32,
+}
+
+impl Peer {
+    /// 서로 파일을 주고받을 수 있는지
+    pub fn compatible(&self) -> bool {
+        self.pv == crate::PROTOCOL
+    }
 }
 
 #[derive(Clone, Default)]
@@ -84,19 +101,28 @@ pub async fn start(me: Announce, discovery_port: u16, iface: Ipv4Addr) -> Result
         loop {
             let Ok((n, from)) = sock.recv_from(&mut buf).await else { continue };
             let Ok(a) = serde_json::from_slice::<Announce>(&buf[..n]) else { continue };
-            if a.proto != PROTO || a.id == my_id {
+            // 옛 버전도 목록에는 보여주고(버전 표시), 전송만 막는다
+            if !a.proto.starts_with("sidshare/") || a.id == my_id {
                 continue;
             }
             let ip: IpAddr = from.ip();
             t.0.lock().unwrap().insert(
                 a.id.clone(),
-                Peer { id: a.id, name: a.name, os: a.os, addr: SocketAddr::new(ip, a.port), last_seen: Instant::now() },
+                Peer {
+                    id: a.id,
+                    name: a.name,
+                    os: a.os,
+                    addr: SocketAddr::new(ip, a.port),
+                    last_seen: Instant::now(),
+                    ver: if a.ver.is_empty() { "0.1.x".into() } else { a.ver },
+                    pv: if a.pv == 0 { 1 } else { a.pv },
+                },
             );
         }
     });
     Ok(table)
 }
 
-pub fn announce_for(id: &str, name: &str, port: u16) -> Announce {
-    Announce { proto: PROTO.into(), id: id.into(), name: name.into(), os: crate::this_os().into(), port }
+pub fn announce_for(id: &str, name: &str, port: u16, ver: &str) -> Announce {
+    Announce { proto: PROTO.into(), id: id.into(), name: name.into(), os: crate::this_os().into(), port, ver: ver.into(), pv: crate::PROTOCOL }
 }

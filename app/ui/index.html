@@ -48,6 +48,13 @@
     </aside>
 
     <main class="content view" id="view-main">
+      <div id="ver-banner" class="ver-banner" hidden>
+        <div class="grow">
+          <b id="ver-banner-title"></b>
+          <div class="sm" id="ver-banner-text"></div>
+        </div>
+        <button class="btn dark sm" id="ver-banner-btn">업데이트</button>
+      </div>
       <div class="target">
         <div class="grow">
           <div class="muted sm">보낼 대상</div>
@@ -66,6 +73,14 @@
         <button class="btn grad sm" id="staged-send">보내기</button>
       </div>
 
+      <div id="blocked" class="blocked" hidden>
+        <div class="blocked-icon">!</div>
+        <div class="grow">
+          <div class="drop-title" id="blocked-title">파일을 주고받을 수 없어요</div>
+          <div class="sm" id="blocked-text"></div>
+        </div>
+        <button class="btn dark sm" id="blocked-btn" hidden>지금 업데이트</button>
+      </div>
       <div id="drop" class="drop">
         <div class="drop-icon">
           <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 16V4M6 10l6-6 6 6"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>

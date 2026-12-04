@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, BufReader, BufWriter};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
 /// 수락할 때 정하는 것
@@ -34,6 +34,8 @@ pub enum Incoming {
     Resumed { offer: Offer, dest: PathBuf },
     Progress { job_id: String, progress: Progress },
     Failed { job_id: String, error: String },
+    /// 버전이 달라 받지 못함. `sender_older`: 보낸 PC가 옛 버전인지
+    Incompatible { from_name: String, from: SocketAddr, sender_version: String, sender_older: bool },
 }
 
 /// 이전에 수락한 작업은 다시 묻지 않고 같은 폴더로 이어받는다.
@@ -70,6 +72,32 @@ impl ResumeBook {
     }
 }
 
+/// 이 PC의 앱 버전 (버전이 다른 상대에게 알려주는 데 쓴다)
+static APP_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_app_version(v: &str) {
+    let _ = APP_VERSION.set(v.to_string());
+}
+
+fn app_version() -> String {
+    APP_VERSION.get().cloned().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+}
+
+/// v0.1.x(암호화 없음)가 보내려고 할 때: 요청을 읽고 "업데이트 필요"로 거절한다.
+/// v0.1.x 화면에는 "상대가 거절함: …" 으로 이 안내가 보인다.
+async fn reject_v1(sock: TcpStream, from: SocketAddr, ev: &mpsc::UnboundedSender<Incoming>) -> Result<()> {
+    let (rd, wr) = sock.into_split();
+    let mut rd = BufReader::new(rd);
+    let mut wr = BufWriter::new(wr);
+    let mut magic = [0u8; 8];
+    rd.read_exact(&mut magic).await?;
+    let offer: Offer = read_json(&mut rd).await?;
+    let reason = format!("받는 PC의 SID Share가 새 버전(v{})이에요. 이 PC의 SID Share를 업데이트한 뒤 다시 보내세요", app_version());
+    write_json(&mut wr, &Reply::Decline { reason }).await?;
+    let _ = ev.send(Incoming::Incompatible { from_name: offer.from_name, from, sender_version: "0.1.x".into(), sender_older: true });
+    Ok(())
+}
+
 pub async fn serve(port: u16, events: mpsc::UnboundedSender<Incoming>, book: ResumeBook) -> Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port)).await.with_context(|| format!("포트 {port}를 열 수 없음"))?;
     let acceptor = crate::tls::acceptor()?;
@@ -82,6 +110,12 @@ pub async fn serve(port: u16, events: mpsc::UnboundedSender<Incoming>, book: Res
             let mut job_id = String::new();
             let r = async {
                 sock.set_nodelay(true)?;
+                // 옛 버전(v0.1.x)인지 첫 8바이트로 확인
+                let mut head = [0u8; 8];
+                let n = tokio::time::timeout(Duration::from_secs(10), sock.peek(&mut head)).await.context("응답 없음")??;
+                if n >= 8 && &head == MAGIC_V1 {
+                    return reject_v1(sock, from, &ev).await;
+                }
                 let tls = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(sock)).await.context("암호화 연결 시간 초과")?.context("암호화 연결 실패")?;
                 handle(tls, from, &ev, &book, &mut job_id).await
             }
@@ -151,6 +185,16 @@ async fn handle<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     }
     let offer: Offer = read_json(&mut rd).await?;
     *job_id_out = offer.job_id.clone();
+    if offer.proto != crate::PROTOCOL {
+        write_json(&mut wr, &Reply::Incompatible { receiver_version: app_version(), receiver_proto: crate::PROTOCOL }).await?;
+        let _ = ev.send(Incoming::Incompatible {
+            from_name: offer.from_name.clone(),
+            from,
+            sender_version: offer.app_version.clone(),
+            sender_older: offer.proto < crate::PROTOCOL,
+        });
+        return Ok(());
+    }
     let paths: Vec<PathBuf> = offer.entries.iter().map(|e| sanitize_rel_path(&e.path)).collect::<Result<_>>()?;
 
     let known = book.get(&offer.job_id);

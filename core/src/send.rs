@@ -13,6 +13,8 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 pub struct SendJob {
+    /// 보내는 쪽 앱 버전
+    pub app_version: String,
     pub job_id: String,
     pub from_id: String,
     pub from_name: String,
@@ -29,6 +31,36 @@ impl std::fmt::Display for Fatal {
 }
 impl std::error::Error for Fatal {}
 
+/// 전송 프로토콜 버전이 달라 주고받을 수 없음 (다시 시도해도 소용없음)
+#[derive(Debug, Clone)]
+pub struct Incompatible {
+    /// 상대 앱 버전 (모르면 None)
+    pub peer_version: Option<String>,
+    /// true: 상대가 옛 버전 / false: 이 PC가 옛 버전
+    pub peer_older: bool,
+}
+impl std::fmt::Display for Incompatible {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let v = self.peer_version.as_deref().map(|v| format!("v{v}")).unwrap_or_else(|| "옛 버전".into());
+        if self.peer_older {
+            write!(f, "상대 PC의 SID Share({v})와 버전이 달라 주고받을 수 없어요 · 상대 PC에서 업데이트해야 해요")
+        } else {
+            write!(f, "이 PC의 SID Share가 옛 버전이라 주고받을 수 없어요 (상대 {v}) · 업데이트한 뒤 다시 보내세요")
+        }
+    }
+}
+impl std::error::Error for Incompatible {}
+
+/// 암호화 연결(TLS) 단계에서 실패: 상대가 옛 버전(암호화 없음)일 가능성
+#[derive(Debug)]
+struct HandshakeFailed(String);
+impl std::fmt::Display for HandshakeFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "암호화 연결 실패: {}", self.0)
+    }
+}
+impl std::error::Error for HandshakeFailed {}
+
 /// 끊기면 자동 재시도 (`max_attempts` = 0이면 무제한)
 pub async fn send_with_retry(
     addr: SocketAddr,
@@ -38,6 +70,7 @@ pub async fn send_with_retry(
 ) -> Result<()> {
     let start = Instant::now();
     let mut attempt = 0u32;
+    let mut handshake_fails = 0u32;
     loop {
         attempt += 1;
         match send_once(addr, job, &progress).await {
@@ -45,8 +78,17 @@ pub async fn send_with_retry(
                 let _ = progress.send(Progress::Finished { bytes, secs: start.elapsed().as_secs_f64() });
                 return Ok(());
             }
-            Err(e) if e.downcast_ref::<Fatal>().is_some() => return Err(e),
+            Err(e) if e.downcast_ref::<Fatal>().is_some() || e.downcast_ref::<Incompatible>().is_some() => return Err(e),
             Err(e) => {
+                // 연결은 되는데 암호화 연결만 두 번 연속 실패 → 상대가 옛 버전(v0.1.x)
+                if e.downcast_ref::<HandshakeFailed>().is_some() {
+                    handshake_fails += 1;
+                    if handshake_fails >= 2 {
+                        return Err(Incompatible { peer_version: None, peer_older: true }.into());
+                    }
+                } else {
+                    handshake_fails = 0;
+                }
                 if max_attempts != 0 && attempt >= max_attempts {
                     return Err(e);
                 }
@@ -69,7 +111,11 @@ async fn send_once(addr: SocketAddr, job: &SendJob, progress: &mpsc::UnboundedSe
         .await
         .context("연결 시간 초과")??;
     stream.set_nodelay(true)?;
-    let tls = crate::tls::connector()?.connect(crate::tls::server_name(), stream).await.context("암호화 연결 실패")?;
+    let tls = match tokio::time::timeout(Duration::from_secs(10), crate::tls::connector()?.connect(crate::tls::server_name(), stream)).await {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => return Err(HandshakeFailed(e.to_string()).into()),
+        Err(_) => bail!("암호화 연결 시간 초과"),
+    };
     let (rd, wr) = tokio::io::split(tls);
     let mut rd = BufReader::new(rd);
     let mut wr = BufWriter::with_capacity(1 << 20, wr);
@@ -85,6 +131,8 @@ async fn send_once(addr: SocketAddr, job: &SendJob, progress: &mpsc::UnboundedSe
             from_name: job.from_name.clone(),
             entries,
             total_bytes: total,
+            app_version: job.app_version.clone(),
+            proto: crate::PROTOCOL,
         },
     )
     .await?;
@@ -92,6 +140,9 @@ async fn send_once(addr: SocketAddr, job: &SendJob, progress: &mpsc::UnboundedSe
     let (mut offsets, verify) = match read_json::<_, Reply>(&mut rd).await? {
         Reply::Accept { offsets, verify } => (offsets, verify),
         Reply::Decline { reason } => return Err(Fatal(format!("상대가 거절함: {reason}")).into()),
+        Reply::Incompatible { receiver_version, receiver_proto } => {
+            return Err(Incompatible { peer_version: Some(receiver_version), peer_older: receiver_proto < crate::PROTOCOL }.into())
+        }
     };
     if offsets.len() != job.items.len() {
         bail!("받는 쪽 응답 형식 오류");

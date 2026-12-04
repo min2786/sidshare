@@ -17,6 +17,16 @@ pub const DEFAULT_PORT: u16 = 53317;
 pub const DISCOVERY_PORT: u16 = 53318;
 pub const CHUNK_SIZE: usize = 4 * 1024 * 1024;
 
+/// 전송 프로토콜 버전. 다르면 서로 파일을 주고받을 수 없다.
+/// 1 = v0.1.x (암호화 없음), 2 = v0.2.x부터 (TLS)
+pub const PROTOCOL: u32 = 2;
+
+/// "0.2.10" > "0.2.9" 처럼 숫자로 비교
+pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let p = |v: &str| v.split(['.', '-']).map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    p(a).cmp(&p(b))
+}
+
 /// 전송 진행 상황. 앱 UI·알림이 이 이벤트를 받아 표시한다.
 #[derive(Debug, Clone)]
 pub enum Progress {

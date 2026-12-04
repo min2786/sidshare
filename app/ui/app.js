@@ -43,18 +43,32 @@ function render() {
   $('peer-count').textContent = state.peers.length;
   $('peers-empty').hidden = state.peers.length > 0;
   $('peers').innerHTML = state.peers.map((p) => `
-    <button class="peer ${p.addr === selectedPeer ? 'on' : ''}" data-peer="${esc(p.addr)}">
+    <button class="peer ${p.addr === selectedPeer ? 'on' : ''} ${p.compat === 'peer_old' || p.compat === 'me_old' ? 'old' : ''}" data-peer="${esc(p.addr)}">
       <span class="peer-icon">${p.manual ? ICON_LINK : p.os === 'macos' ? ICON_MAC : ICON_PC}</span>
       <span class="grow">
         <span class="peer-name" style="display:block">${esc(p.name)}</span>
-        <span class="peer-meta" style="display:block">${esc(OS[p.os] || p.os)} · ${esc(p.addr.split(':')[0])}</span>
+        <span class="peer-meta" style="display:block">${esc(OS[p.os] || p.os)} · ${p.ver ? 'v' + esc(p.ver) : esc(p.addr.split(':')[0])}${p.compat === 'peer_old' ? '<span class="ver-tag">업데이트 필요</span>' : p.compat === 'me_old' ? '<span class="ver-tag">이 PC가 옛 버전</span>' : ''}</span>
       </span>
       ${p.manual ? '' : '<span class="dot"></span>'}
     </button>`).join('');
   const peer = state.peers.find((p) => p.addr === selectedPeer);
+  const blocked = peer && (peer.compat === 'peer_old' || peer.compat === 'me_old');
   $('target-name').textContent = peer ? peer.name : (state.peers.length ? '왼쪽에서 받을 기기를 고르세요' : '기기를 찾는 중…');
-  $('pick-folder').disabled = $('pick-files').disabled = !peer;
+  $('pick-folder').disabled = $('pick-files').disabled = !peer || blocked;
   $('drop').classList.toggle('disabled', !peer);
+  $('drop').hidden = !!blocked;
+  $('blocked').hidden = !blocked;
+  if (blocked) {
+    if (peer.compat === 'peer_old') {
+      $('blocked-title').textContent = `${peer.name}의 SID Share가 옛 버전이에요 (v${peer.ver})`;
+      $('blocked-text').textContent = `버전이 달라 파일을 주고받을 수 없어요. ${peer.name} PC에서 SID Share를 업데이트하도록 알려주세요. v0.1.x는 자동 업데이트가 없어서 새 버전을 한 번 직접 설치해야 해요.`;
+      $('blocked-btn').hidden = true;
+    } else {
+      $('blocked-title').textContent = `이 PC의 SID Share가 옛 버전이에요 (상대 v${peer.ver})`;
+      $('blocked-text').textContent = `버전이 달라 ${peer.name}와(과) 파일을 주고받을 수 없어요. 업데이트하면 바로 주고받을 수 있어요.`;
+      $('blocked-btn').hidden = false;
+    }
+  }
   $('drop-title').textContent = peer ? `${peer.name}에게 보낼 파일·폴더를 끌어다 놓으세요` : '받을 기기를 먼저 고르세요';
 
   // 탐색기 우클릭으로 들어온 항목
@@ -65,6 +79,18 @@ function render() {
     $('staged-names').textContent = staged.map((s) => s.split(/[\\/]/).pop()).join(', ');
     $('staged-send').disabled = !peer;
     $('staged-send').textContent = peer ? `${peer.name}에게 보내기` : '받을 기기를 고르세요';
+  }
+
+  // 새 버전 권유 배너: 다른 PC가 더 새 버전을 쓰거나, 옛 버전이라 막힌 적이 있을 때
+  const newer = state.newest_peer || state.blocked_by_old;
+  $('ver-banner').hidden = !newer;
+  if (newer) {
+    const target = state.update.version || state.newest_peer || state.blocked_by_old;
+    $('ver-banner-title').textContent = state.blocked_by_old ? 'SID Share를 업데이트해야 해요' : '새 버전이 나왔어요';
+    $('ver-banner-text').textContent = state.blocked_by_old
+      ? `이 PC가 옛 버전(v${state.me.version})이라 새 버전 PC와 파일을 주고받을 수 없어요.`
+      : `다른 PC가 v${target}을(를) 쓰고 있어요. 이 PC는 v${state.me.version}이에요. 업데이트를 권해요.`;
+    $('ver-banner-btn').textContent = state.update.version ? `v${state.update.version}으로 업데이트` : '새 버전 받기';
   }
 
   // 업데이트 배지·로그 오류 배지
@@ -92,6 +118,7 @@ function jobLook(j) {
     case 'paused': return { cls: 'warn', st: 'st-warn', label: `일시정지 ${p}`, bar: 'warn' };
     case 'done': return { cls: '', st: 'st-ok', label: '완료 · 검증됨', bar: 'done' };
     case 'declined': return { cls: 'err', st: 'st-err', label: '거절됨', bar: 'err' };
+    case 'incompatible': return { cls: 'warn', st: 'st-warn', label: '버전 다름', bar: 'warn' };
     default: return { cls: 'err', st: 'st-err', label: '실패', bar: 'err' };
   }
 }
@@ -203,6 +230,8 @@ function loop() {
 async function sendTo(addr, paths) {
   const p = state.peers.find((x) => x.addr === addr);
   if (!p || !paths.length) return;
+  if (p.compat === 'peer_old') { toast(`${p.name}의 SID Share가 옛 버전이라 보낼 수 없어요. 상대 PC에서 업데이트가 필요해요.`); return; }
+  if (p.compat === 'me_old') { toast('이 PC의 SID Share를 먼저 업데이트하세요.'); goUpdate(); return; }
   try {
     await invoke('send_paths', { peerName: p.name, peerAddr: p.addr, paths });
     toast(`${p.name}에게 보내기 시작`);
@@ -218,6 +247,13 @@ $('peers').addEventListener('click', (e) => {
   const b = e.target.closest('[data-peer]'); if (!b) return;
   selectedPeer = b.dataset.peer; render();
 });
+
+function goUpdate() {
+  if (state?.update.version) { updOpen = true; renderUpdate(); }
+  else invoke('open_releases');
+}
+$('ver-banner-btn').onclick = goUpdate;
+$('blocked-btn').onclick = goUpdate;
 
 $('pick-files').onclick = async () => { const r = await pick(false); if (r) sendTo(selectedPeer, [].concat(r)); };
 $('pick-folder').onclick = async () => { const r = await pick(true); if (r) sendTo(selectedPeer, [].concat(r)); };
@@ -336,6 +372,8 @@ const CODES = {
   'E-SEND-003': { cause: '이어 보낼 원본 파일을 찾지 못했어요. 파일이 옮겨졌거나 지워졌을 수 있어요.', fix: '목록에서 지우고 파일을 다시 보내세요.' },
   'E-UPD-001': { cause: '업데이트를 내려받거나 설치하지 못했어요.', fix: '인터넷 연결을 확인하고 다시 시도하세요.', act: ['update', '다시 업데이트'] },
   'W-UPD-001': { cause: '새 버전 확인에 실패했어요. 인터넷이 연결돼 있지 않을 수 있어요 (파일 전송에는 영향 없음).', fix: '인터넷이 연결되면 자동으로 다시 확인해요.' },
+  'W-VER-001': { cause: '상대 PC와 SID Share 버전이 달라 보낼 수 없었어요.', fix: '옛 버전을 쓰는 쪽이 업데이트해야 해요. 이 PC가 옛 버전이면 위쪽 업데이트 버튼을 누르세요.', act: ['update', '업데이트 확인'] },
+  'W-VER-002': { cause: '버전이 다른 PC가 파일을 보내려 해서 받지 않았어요.', fix: '보낸 PC가 옛 버전이면 그 PC에서 업데이트하도록 알려주세요. 이 PC가 옛 버전이면 업데이트하세요.', act: ['update', '업데이트 확인'] },
   'E-GEN-001': { cause: '예상하지 못한 오류예요.', fix: '"관리자에게 보내기"로 로그를 전달하세요.' },
 };
 let logs = [];
@@ -376,7 +414,7 @@ $('log-detail').addEventListener('click', async (e) => {
   const a = e.target.closest('[data-logact]')?.dataset.logact;
   if (a === 'net') go('net');
   if (a === 'restart') invoke('restart_app');
-  if (a === 'update') startUpdate();
+  if (a === 'update') { if (state?.update.version) startUpdate(); else { invoke('check_update').then(refresh).catch(() => {}); goUpdate(); } }
 });
 $('log-open').onclick = () => invoke('open_log_dir');
 $('log-export').onclick = async () => {

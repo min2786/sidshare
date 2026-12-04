@@ -11,6 +11,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAGIC: &[u8; 8] = b"SIDSHR02";
+/// v0.1.x가 암호화 없이 보내는 첫 8바이트
+pub const MAGIC_V1: &[u8; 8] = b"SIDSHR01";
 pub const MAX_JSON: usize = 256 * 1024 * 1024; // 파일 수십만 개 목록까지 허용
 
 pub const TAG_FILE_START: u8 = 1;
@@ -35,6 +37,16 @@ pub struct Offer {
     pub from_name: String,
     pub entries: Vec<Entry>,
     pub total_bytes: u64,
+    /// 보내는 쪽 앱 버전
+    #[serde(default)]
+    pub app_version: String,
+    /// 보내는 쪽 전송 프로토콜 버전
+    #[serde(default = "default_proto")]
+    pub proto: u32,
+}
+
+fn default_proto() -> u32 {
+    crate::PROTOCOL
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +60,8 @@ pub enum Reply {
         verify: Vec<Verify>,
     },
     Decline { reason: String },
+    /// 전송 프로토콜 버전이 달라 주고받을 수 없음
+    Incompatible { receiver_version: String, receiver_proto: u32 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

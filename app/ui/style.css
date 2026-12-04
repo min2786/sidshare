@@ -244,3 +244,12 @@ button { cursor: pointer; }
 @keyframes pulse { 0%,100% { transform: scale(1); opacity: 1; } 50% { transform: scale(.86); opacity: .55; } }
 .pulse { width: 58px; height: 81px; animation: pulse 1.2s ease-in-out infinite; display: block; margin: 20px auto 14px; }
 .pick-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+
+/* 버전 호환 */
+.ver-banner { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 12px; background: linear-gradient(90deg, #EEF7DC, #FBF4C8); border: 1px solid #DCE9B4; font-size: 13.5px; }
+.peer.old .peer-name { color: var(--muted); }
+.peer.old .dot { background: #E8A15C; }
+.ver-tag { font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: var(--warn-bg); color: var(--warn); margin-left: 4px; white-space: nowrap; }
+.blocked { height: 128px; flex: none; border-radius: 16px; border: 2px solid #F3D2AE; background: #FFF8F1; display: flex; align-items: center; gap: 18px; padding: 0 28px; }
+.blocked-icon { width: 52px; height: 52px; border-radius: 14px; background: var(--warn-bg); color: var(--warn); display: flex; align-items: center; justify-content: center; font-size: 24px; font-weight: 800; flex: none; }
+.blocked .sm { color: var(--ink2); line-height: 1.6; }
