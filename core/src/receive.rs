@@ -1,0 +1,279 @@
+//! 받기. 앱(또는 CLI)이 요청마다 수락 여부와 저장 위치를 정한다.
+//!
+//! - 받는 중인 파일은 `이름.sidpart`로 쓰고, 다 받으면 원래 이름으로 바꾼다.
+//! - 진행 상태는 저장 폴더의 `.sidshare/<작업ID>.json`에 기록한다. 같은 작업이
+//!   다시 들어오면 이 기록을 보고 파일별로 이어받을 위치를 알려준다.
+//! - 조각마다 BLAKE3 해시를 확인한다. 깨진 조각이 오면 연결을 끊고, 보내는 쪽은
+//!   마지막으로 검증된 지점부터 다시 보낸다.
+//! - 디스크 쓰기는 별도 스레드에서 해서 네트워크 수신과 겹쳐 진행한다.
+
+use crate::protocol::*;
+use crate::{Progress, CHUNK_SIZE};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::io::{Seek, SeekFrom, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, BufReader, BufWriter};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+
+pub enum Incoming {
+    /// 새 전송 요청. `respond`로 저장 폴더(수락) 또는 None(거절)을 보낸다.
+    Request { offer: Offer, from: SocketAddr, resuming: bool, respond: oneshot::Sender<Option<PathBuf>> },
+    Progress { job_id: String, progress: Progress },
+    Failed { job_id: String, error: String },
+}
+
+/// 이전에 수락한 작업은 다시 묻지 않고 같은 폴더로 이어받는다.
+#[derive(Clone, Default)]
+pub struct ResumeBook(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, PathBuf>>>);
+
+pub async fn serve(port: u16, events: mpsc::UnboundedSender<Incoming>) -> Result<()> {
+    let listener = TcpListener::bind(("0.0.0.0", port)).await.with_context(|| format!("포트 {port}를 열 수 없음"))?;
+    let book = ResumeBook::default();
+    loop {
+        let (sock, from) = listener.accept().await?;
+        let ev = events.clone();
+        let book = book.clone();
+        tokio::spawn(async move {
+            let mut job_id = String::new();
+            if let Err(e) = handle(sock, from, &ev, &book, &mut job_id).await {
+                let _ = ev.send(Incoming::Failed { job_id, error: format!("{e:#}") });
+            }
+        });
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct JobState {
+    job_id: String,
+    /// 파일별로 검증 완료된 바이트 수 (`SKIP` = 완료)
+    offsets: Vec<u64>,
+}
+
+fn state_path(dest: &Path, job_id: &str) -> PathBuf {
+    let safe: String = job_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    dest.join(".sidshare").join(format!("{safe}.json"))
+}
+
+fn part_path(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(".sidpart");
+    PathBuf::from(s)
+}
+
+fn load_offsets(dest: &Path, offer: &Offer, paths: &[PathBuf]) -> Vec<u64> {
+    let st: Option<JobState> = std::fs::read(state_path(dest, &offer.job_id))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(|s: &JobState| s.offsets.len() == offer.entries.len());
+    let Some(st) = st else { return vec![0; offer.entries.len()] };
+    offer
+        .entries
+        .iter()
+        .zip(paths)
+        .zip(st.offsets)
+        .map(|((e, p), off)| {
+            let final_ok = std::fs::metadata(p).map(|m| m.len() == e.size).unwrap_or(false);
+            if off == SKIP || (off >= e.size && final_ok) {
+                return if final_ok { SKIP } else { 0 };
+            }
+            let part_len = std::fs::metadata(part_path(p)).map(|m| m.len()).unwrap_or(0);
+            if part_len == 0 { 0 } else { off.min(e.size) }
+        })
+        .collect()
+}
+
+async fn handle(
+    sock: TcpStream,
+    from: SocketAddr,
+    ev: &mpsc::UnboundedSender<Incoming>,
+    book: &ResumeBook,
+    job_id_out: &mut String,
+) -> Result<()> {
+    sock.set_nodelay(true)?;
+    let (rd, wr) = sock.into_split();
+    let mut rd = BufReader::with_capacity(1 << 20, rd);
+    let mut wr = BufWriter::new(wr);
+
+    let mut magic = [0u8; 8];
+    rd.read_exact(&mut magic).await?;
+    if &magic != MAGIC {
+        bail!("SID Share 연결이 아님");
+    }
+    let offer: Offer = read_json(&mut rd).await?;
+    *job_id_out = offer.job_id.clone();
+    let paths: Vec<PathBuf> = offer.entries.iter().map(|e| sanitize_rel_path(&e.path)).collect::<Result<_>>()?;
+
+    let known = book.0.lock().unwrap().get(&offer.job_id).cloned();
+    let dest = match known {
+        Some(d) => Some(d),
+        None => {
+            let (tx, rx) = oneshot::channel();
+            let _ = ev.send(Incoming::Request { offer: offer.clone(), from, resuming: false, respond: tx });
+            rx.await.unwrap_or(None)
+        }
+    };
+    let Some(dest) = dest else {
+        write_json(&mut wr, &Reply::Decline { reason: "받는 사람이 거절함".into() }).await?;
+        return Ok(());
+    };
+    book.0.lock().unwrap().insert(offer.job_id.clone(), dest.clone());
+
+    let abs: Vec<PathBuf> = paths.iter().map(|p| dest.join(p)).collect();
+    let offsets = load_offsets(&dest, &offer, &abs);
+    write_json(&mut wr, &Reply::Accept { offsets: offsets.clone() }).await?;
+
+    let skipped: u64 = offer.entries.iter().zip(&offsets).map(|(e, &o)| if o == SKIP { e.size } else { o }).sum();
+    let total = offer.total_bytes;
+    let _ = ev.send(Incoming::Progress { job_id: offer.job_id.clone(), progress: Progress::Accepted { total_bytes: total, skipped_bytes: skipped } });
+
+    // 디스크 쓰기 스레드
+    let (wtx, wrx) = mpsc::channel::<WriteCmd>(4);
+    let writer = {
+        let st = JobState { job_id: offer.job_id.clone(), offsets };
+        let sizes: Vec<u64> = offer.entries.iter().map(|e| e.size).collect();
+        let dest = dest.clone();
+        tokio::task::spawn_blocking(move || write_loop(wrx, dest, abs, sizes, st))
+    };
+
+    let started = Instant::now();
+    let mut done = skipped;
+    let mut last_report = Instant::now();
+    let net = async {
+        loop {
+            match rd.read_u8().await? {
+                TAG_FILE_START => {
+                    let idx = rd.read_u32().await? as usize;
+                    let off = rd.read_u64().await?;
+                    if idx >= offer.entries.len() {
+                        bail!("잘못된 파일 번호");
+                    }
+                    wtx.send(WriteCmd::Start(idx, off)).await.ok();
+                }
+                TAG_CHUNK => {
+                    let len = rd.read_u32().await? as usize;
+                    if len > CHUNK_SIZE {
+                        bail!("조각 크기 오류");
+                    }
+                    let mut buf = vec![0u8; len];
+                    rd.read_exact(&mut buf).await?;
+                    let mut h = [0u8; 32];
+                    rd.read_exact(&mut h).await?;
+                    done += len as u64;
+                    if wtx.send(WriteCmd::Chunk(buf, h)).await.is_err() {
+                        bail!("쓰기 중단");
+                    }
+                    if last_report.elapsed() > Duration::from_millis(250) {
+                        last_report = Instant::now();
+                        let _ = ev.send(Incoming::Progress { job_id: offer.job_id.clone(), progress: Progress::Bytes { done, total } });
+                    }
+                }
+                TAG_FILE_END => {
+                    wtx.send(WriteCmd::End).await.ok();
+                }
+                TAG_JOB_END => return Ok::<_, anyhow::Error>(()),
+                t => bail!("알 수 없는 데이터 ({t})"),
+            }
+        }
+    };
+    let net_res = net.await;
+    drop(wtx);
+    let write_res = writer.await?;
+
+    match (net_res, write_res) {
+        (Ok(()), Ok(true)) => {
+            let _ = std::fs::remove_file(state_path(&dest, &offer.job_id));
+            let _ = std::fs::remove_dir(dest.join(".sidshare"));
+            book.0.lock().unwrap().remove(&offer.job_id);
+            write_json(&mut wr, &Done { ok: true, message: String::new() }).await?;
+            let _ = ev.send(Incoming::Progress { job_id: offer.job_id.clone(), progress: Progress::Finished { bytes: total, secs: started.elapsed().as_secs_f64() } });
+            Ok(())
+        }
+        (Ok(()), Ok(false)) => {
+            write_json(&mut wr, &Done { ok: false, message: "일부 파일이 완료되지 않음".into() }).await?;
+            bail!("일부 파일이 완료되지 않음")
+        }
+        (_, Err(e)) => {
+            let _ = write_json(&mut wr, &Done { ok: false, message: format!("{e:#}") }).await;
+            Err(e)
+        }
+        (Err(e), _) => Err(e.context("연결 끊김 · 받은 부분은 저장됨")),
+    }
+}
+
+enum WriteCmd {
+    Start(usize, u64),
+    Chunk(Vec<u8>, [u8; 32]),
+    End,
+}
+
+/// 반환값: 모든 파일이 완료됐으면 true
+fn write_loop(mut rx: mpsc::Receiver<WriteCmd>, dest: PathBuf, abs: Vec<PathBuf>, sizes: Vec<u64>, mut st: JobState) -> Result<bool> {
+    let sp = state_path(&dest, &st.job_id);
+    std::fs::create_dir_all(sp.parent().unwrap())?;
+    let save = |st: &JobState| -> Result<()> {
+        let tmp = sp.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec(st)?)?;
+        std::fs::rename(&tmp, &sp)?;
+        Ok(())
+    };
+    save(&st)?;
+    let mut last_save = Instant::now();
+    let mut cur: Option<(usize, std::fs::File, u64)> = None;
+
+    let result = (|| -> Result<()> {
+        while let Some(cmd) = rx.blocking_recv() {
+            match cmd {
+                WriteCmd::Start(idx, off) => {
+                    let target = &abs[idx];
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent).with_context(|| format!("폴더를 만들 수 없음: {}", parent.display()))?;
+                    }
+                    let part = part_path(target);
+                    let mut f = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part)
+                        .with_context(|| format!("파일을 만들 수 없음: {}", part.display()))?;
+                    if off == 0 {
+                        f.set_len(0)?;
+                        f.set_len(sizes[idx]).context("저장 공간 부족 또는 쓰기 실패")?; // 미리 공간 확보
+                    }
+                    f.seek(SeekFrom::Start(off))?;
+                    cur = Some((idx, f, off));
+                }
+                WriteCmd::Chunk(buf, h) => {
+                    let Some((idx, f, off)) = cur.as_mut() else { bail!("순서 오류") };
+                    if blake3::hash(&buf).as_bytes() != &h {
+                        bail!("조각 검증 실패 (데이터 손상) · 해당 지점부터 다시 받음");
+                    }
+                    f.write_all(&buf).context("디스크 쓰기 실패")?;
+                    *off += buf.len() as u64;
+                    st.offsets[*idx] = *off;
+                    if last_save.elapsed() > Duration::from_millis(500) {
+                        save(&st)?;
+                        last_save = Instant::now();
+                    }
+                }
+                WriteCmd::End => {
+                    let Some((idx, f, off)) = cur.take() else { bail!("순서 오류") };
+                    if off != sizes[idx] {
+                        bail!("파일 크기 불일치: {}", abs[idx].display());
+                    }
+                    f.set_len(off)?;
+                    drop(f);
+                    std::fs::rename(part_path(&abs[idx]), &abs[idx])?;
+                    st.offsets[idx] = SKIP;
+                    if last_save.elapsed() > Duration::from_millis(500) {
+                        save(&st)?;
+                        last_save = Instant::now();
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    save(&st)?;
+    result?;
+    Ok(st.offsets.iter().all(|&o| o == SKIP))
+}
