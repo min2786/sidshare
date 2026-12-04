@@ -27,6 +27,8 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       release: ${{ steps.v.outputs.release }}
+      need_windows: ${{ steps.v.outputs.need_windows }}
+      need_mac: ${{ steps.v.outputs.need_mac }}
       notes: ${{ steps.v.outputs.notes }}
     steps:
       - uses: actions/checkout@v4
@@ -52,12 +54,20 @@ jobs:
             echo "${NOTES:-- 자잘한 개선}"
             echo "SIDSHARE_EOF"
           } >> "$GITHUB_OUTPUT"
-          ASSETS=$(gh api "repos/${{ github.repository }}/releases/tags/v$VERSION" -q '.assets | length' 2>/dev/null || echo 0)
-          if [ "$ASSETS" -gt 0 ]; then
-            echo "v$VERSION 릴리스가 이미 있어요 (파일 $ASSETS개) · 건너뜀"
+          # 이미 올라간 파일을 보고 빠진 플랫폼만 만든다 (한쪽 빌드가 실패했을 때 다시 채우기)
+          NAMES=$(gh api "repos/${{ github.repository }}/releases/tags/v$VERSION" -q '.assets[].name' 2>/dev/null || true)
+          NEED_WIN=true; NEED_MAC=true
+          echo "$NAMES" | grep -q "_x64-setup.exe$" && NEED_WIN=false
+          # Mac: 공통(universal) 또는 실리콘·인텔 둘 다 있으면 완료
+          if echo "$NAMES" | grep -q "_universal.dmg$"; then NEED_MAC=false; fi
+          if echo "$NAMES" | grep -q "_aarch64.dmg$" && echo "$NAMES" | grep -q "_x64.dmg$"; then NEED_MAC=false; fi
+          echo "need_windows=$NEED_WIN" >> "$GITHUB_OUTPUT"
+          echo "need_mac=$NEED_MAC" >> "$GITHUB_OUTPUT"
+          if [ "$NEED_WIN" = false ] && [ "$NEED_MAC" = false ]; then
+            echo "v$VERSION 릴리스가 이미 완성돼 있어요 · 건너뜀"
             echo "release=false" >> "$GITHUB_OUTPUT"
           else
-            echo "v$VERSION 릴리스를 만듭니다"
+            echo "v$VERSION 릴리스 만들기 · Windows=$NEED_WIN Mac=$NEED_MAC"
             echo "release=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -69,27 +79,36 @@ jobs:
       matrix:
         include:
           - os: windows-latest
+            platform: windows
             args: ""
             rust_target: ""
+          # Mac은 실리콘·인텔 공통(universal) 하나로 빌드 (Mac 빌드 서버 대기를 한 번으로)
           - os: macos-latest
-            args: --target aarch64-apple-darwin
-            rust_target: aarch64-apple-darwin
-          - os: macos-latest
-            args: --target x86_64-apple-darwin
-            rust_target: x86_64-apple-darwin
+            platform: mac
+            args: --target universal-apple-darwin
+            rust_target: aarch64-apple-darwin,x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
+      - name: 이미 올라간 플랫폼이면 건너뛰기
+        if: (matrix.platform == 'windows' && needs.check.outputs.need_windows != 'true') || (matrix.platform == 'mac' && needs.check.outputs.need_mac != 'true')
+        run: echo "skip"
       - uses: actions/checkout@v4
+        if: (matrix.platform == 'windows' && needs.check.outputs.need_windows == 'true') || (matrix.platform == 'mac' && needs.check.outputs.need_mac == 'true')
       - uses: dtolnay/rust-toolchain@stable
+        if: (matrix.platform == 'windows' && needs.check.outputs.need_windows == 'true') || (matrix.platform == 'mac' && needs.check.outputs.need_mac == 'true')
         with:
           targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@v2
+        if: (matrix.platform == 'windows' && needs.check.outputs.need_windows == 'true') || (matrix.platform == 'mac' && needs.check.outputs.need_mac == 'true')
         with:
           key: release-${{ matrix.os }}-${{ matrix.rust_target }}
       - uses: actions/setup-node@v4
+        if: (matrix.platform == 'windows' && needs.check.outputs.need_windows == 'true') || (matrix.platform == 'mac' && needs.check.outputs.need_mac == 'true')
         with:
           node-version: 22
       - uses: tauri-apps/tauri-action@v0
+        if: (matrix.platform == 'windows' && needs.check.outputs.need_windows == 'true') || (matrix.platform == 'mac' && needs.check.outputs.need_mac == 'true')
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -105,8 +124,7 @@ jobs:
 
             ## 설치
             - **Windows**: `SID.Share_${{ needs.check.outputs.version }}_x64-setup.exe`
-            - **Mac (Apple 실리콘, M1 이후)**: `SID.Share_${{ needs.check.outputs.version }}_aarch64.dmg`
-            - **Mac (인텔)**: `SID.Share_${{ needs.check.outputs.version }}_x64.dmg`
+            - **Mac (Apple 실리콘·인텔 공통)**: `SID.Share_${{ needs.check.outputs.version }}_universal.dmg`
 
             이미 설치돼 있으면 앱이 새 버전을 알려주고, 업데이트 버튼으로 자동 설치돼요.
           releaseDraft: false

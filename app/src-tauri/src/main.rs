@@ -761,10 +761,8 @@ fn open_installer(app: AppHandle) {
         Some(v) => {
             let file = if cfg!(target_os = "windows") {
                 format!("SID.Share_{v}_x64-setup.exe")
-            } else if cfg!(target_arch = "aarch64") {
-                format!("SID.Share_{v}_aarch64.dmg")
             } else {
-                format!("SID.Share_{v}_x64.dmg")
+                format!("SID.Share_{v}_universal.dmg")
             };
             format!("https://github.com/min2786/sidshare/releases/download/v{v}/{file}")
         }
