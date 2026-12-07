@@ -395,12 +395,28 @@ function renderRequest() {
 
 // ───────── 동작 ─────────
 
+// 상태가 바뀌었을 때만 화면을 다시 그린다
+let lastJson = '';
 async function refresh() {
-  try { state = await invoke('get_state'); render(); } catch (e) { console.error(e); }
+  try {
+    const next = await invoke('get_state');
+    const json = JSON.stringify(next);
+    state = next;
+    if (json !== lastJson || state.open_view) { lastJson = json; render(); }
+  } catch (e) { console.error(e); }
 }
 
+// 전송·측정·업데이트 중이면 자주, 한가하면 드물게, 창이 숨겨지면 더 드물게 확인
+function busy() {
+  if (!state) return true;
+  return state.requests.length > 0
+    || state.jobs.some((j) => ['running', 'connecting', 'retrying', 'asking'].includes(j.state))
+    || ['ping', 'up1', 'upn', 'down', 'disk'].includes(state.speed.stage)
+    || ['downloading', 'installing', 'restarting'].includes(state.update.stage);
+}
 function loop() {
-  refresh().finally(() => setTimeout(loop, document.visibilityState === 'visible' ? 400 : 2000));
+  const wait = document.visibilityState !== 'visible' ? 3000 : busy() ? 400 : 1500;
+  refresh().finally(() => setTimeout(loop, wait));
 }
 
 async function sendTo(addrs, paths) {
@@ -421,22 +437,9 @@ async function pick(directory) {
   return invoke('plugin:dialog|open', { options: { directory, multiple: true, title: directory ? '보낼 폴더' : '보낼 파일' } });
 }
 
-$('peers').addEventListener('click', async (e) => {
+$('peers').addEventListener('click', (e) => {
   const more = e.target.closest('[data-more]');
   if (more) { e.stopPropagation(); openMenu = openMenu === more.dataset.more ? null : more.dataset.more; render(); return; }
-  const pm = null;
-  if (pm) {
-    e.stopPropagation();
-    const a = pm.dataset.addr; const p = state.peers.find((x) => x.addr === a);
-    openMenu = null;
-    if (pm.dataset.pm === 'send') { selected.clear(); if (p && usable(p)) selected.add(a); render(); }
-    if (pm.dataset.pm === 'speed') { spKey = p?.key || null; go('speed'); }
-    if (pm.dataset.pm === 'probe') {
-      toast(`${p.name}에 연결해 보는 중…`);
-      try { const ms = await invoke('probe', { addr: a }); toast(`${p.name} 연결됨 · ${ms} ms`); } catch (err) { toast(`${p.name} · ${err}`); }
-    }
-    render(); return;
-  }
   const c = e.target.closest('[data-check]');
   const b = e.target.closest('[data-peer]');
   const addr = c?.dataset.check || b?.dataset.peer;

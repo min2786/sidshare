@@ -279,7 +279,18 @@ struct Inner {
     speed_history: Vec<SpeedRecord>,
 }
 
+/// 화면 새로고침마다 다시 조회하기엔 무거운 값 (5초 캐시)
+#[derive(Default)]
+struct SlowCache {
+    at: Option<Instant>,
+    dirs: Vec<String>,
+    free: Vec<Option<u64>>,
+    ip: String,
+    link: String,
+}
+
 struct AppState {
+    cache: Mutex<SlowCache>,
     inner: Mutex<Inner>,
     dir: PathBuf,
     peers: discovery::PeerTable,
@@ -287,6 +298,16 @@ struct AppState {
 }
 
 impl AppState {
+    /// 설정을 바꾸고 바로 저장한다
+    fn edit_cfg(&self, f: impl FnOnce(&mut Config)) -> Config {
+        let cfg = {
+            let mut g = self.inner.lock().unwrap();
+            f(&mut g.cfg);
+            g.cfg.clone()
+        };
+        self.save_cfg(&cfg);
+        cfg
+    }
     fn save_cfg(&self, cfg: &Config) {
         let _ = std::fs::create_dir_all(&self.dir);
         let _ = std::fs::write(self.dir.join("config.json"), serde_json::to_vec_pretty(cfg).unwrap_or_default());
@@ -339,6 +360,25 @@ fn show_main(app: &AppHandle) {
         let _ = w.unminimize();
         let _ = w.set_focus();
     }
+}
+
+fn offer_files(offer: &Offer) -> Vec<(String, u64)> {
+    offer.entries.iter().map(|e| (e.path.clone(), e.size)).collect()
+}
+
+/// 받는 작업 한 줄 (요청이 왔을 때 / 다시 연결됐을 때)
+fn recv_job(offer: &Offer, state: &'static str, message: &str, dest: Option<String>) -> JobView {
+    let files = offer_files(offer);
+    let (_, title, warn) = summarize(&files);
+    JobView {
+        id: offer.job_id.clone(), kind: "recv", peer: offer.from_name.clone(), title, files: files.len(),
+        total: offer.total_bytes, done: 0, speed: 0.0, state, message: message.into(), dest, warn, group: None, notified_problem: false,
+    }
+}
+
+/// 속도 표시를 부드럽게 (지수 이동 평균)
+fn ema(prev: f64, now: f64) -> f64 {
+    if prev == 0.0 { now } else { prev * 0.7 + now * 0.3 }
 }
 
 fn fmt_bytes(b: u64) -> String {
@@ -480,7 +520,7 @@ fn run_send(app: AppHandle, st: Arc<AppState>, id: String, job: Arc<send::SendJo
                         let dt = last.0.elapsed().as_secs_f64();
                         if dt > 0.2 {
                             let inst = (done.saturating_sub(last.1)) as f64 / dt;
-                            j.speed = if j.speed == 0.0 { inst } else { j.speed * 0.7 + inst * 0.3 };
+                            j.speed = ema(j.speed, inst);
                             last = (Instant::now(), done);
                         }
                         j.done = done.min(j.total);
@@ -613,12 +653,24 @@ fn get_state(st: State<Arc<AppState>>) -> Snapshot {
         .map(|p| p.ver.clone())
         .max_by(|a, b| sidshare_core::version_cmp(a, b));
     let ip = g.cfg.iface.clone().unwrap_or_else(|| local_ip_address::local_ip().map(|i| i.to_string()).unwrap_or_else(|_| "-".into()));
+    let (link, free) = {
+        let mut c = st.cache.lock().unwrap();
+        let stale = c.at.map_or(true, |t| t.elapsed() > Duration::from_secs(5)) || c.ip != ip || c.dirs != g.cfg.recent_dirs;
+        if stale {
+            c.link = net::interfaces().into_iter().find(|i| i.ip == ip).map(|i| i.kind.to_string()).unwrap_or_else(|| "other".into());
+            c.free = g.cfg.recent_dirs.iter().map(|d| fs2::available_space(d).ok()).collect();
+            c.dirs = g.cfg.recent_dirs.clone();
+            c.ip = ip.clone();
+            c.at = Some(Instant::now());
+        }
+        (c.link.clone(), c.free.clone())
+    };
     Snapshot {
-        me: MeView { link: net::interfaces().into_iter().find(|i| i.ip == ip).map(|i| i.kind.to_string()).unwrap_or_else(|| "other".into()), name: g.cfg.name.clone(), ip, port: DEFAULT_PORT, version: env!("CARGO_PKG_VERSION").into(), os: sidshare_core::this_os() },
+        me: MeView { link, name: g.cfg.name.clone(), ip, port: DEFAULT_PORT, version: env!("CARGO_PKG_VERSION").into(), os: sidshare_core::this_os() },
         peers,
         jobs: g.jobs.iter().rev().cloned().collect(),
         requests: g.requests.iter().map(|r| r.0.clone()).collect(),
-        recent_dirs: g.cfg.recent_dirs.iter().map(|d| DirView { path: d.clone(), free: fs2::available_space(d).ok() }).collect(),
+        recent_dirs: g.cfg.recent_dirs.iter().cloned().zip(free).map(|(path, free)| DirView { path, free }).collect(),
         staged,
         listen_error: g.listen_error.clone().or_else(|| g.discovery_error.clone()),
         unseen_errors: unseen,
@@ -927,13 +979,8 @@ fn set_update_mode(app: AppHandle, mode: String) -> Result<(), String> {
         return Err("알 수 없는 방식".into());
     }
     let st = app_state(&app);
-    let cfg = {
-        let mut g = st.inner.lock().unwrap();
-        g.cfg.update_mode = mode.clone();
-        g.cfg.clone()
-    };
+    st.edit_cfg(|c| c.update_mode = mode.clone());
     st.log.info("I-UPD-020", format!("업데이트 방식 변경 · {mode}"));
-    st.save_cfg(&cfg);
     Ok(())
 }
 
@@ -968,39 +1015,24 @@ fn open_releases(app: AppHandle) {
 #[tauri::command]
 fn set_name(app: AppHandle, name: String) {
     let st = app_state(&app);
-    let cfg = {
-        let mut g = st.inner.lock().unwrap();
-        g.cfg.name = name.trim().chars().take(40).collect();
-        g.cfg.clone()
-    };
+    let cfg = st.edit_cfg(|c| c.name = name.trim().chars().take(40).collect());
     st.log.info("I-APP-003", format!("PC 이름 변경 · {}", cfg.name));
-    st.save_cfg(&cfg);
 }
 
 #[tauri::command]
 fn add_manual_peer(app: AppHandle, name: String, addr: String) -> Result<(), String> {
     let addr = if addr.contains(':') { addr } else { format!("{addr}:{DEFAULT_PORT}") };
     addr.parse::<SocketAddr>().map_err(|_| "IP 주소 형식이 올바르지 않아요 (예: 192.168.0.31)".to_string())?;
-    let st = app_state(&app);
-    let cfg = {
-        let mut g = st.inner.lock().unwrap();
-        g.cfg.manual_peers.retain(|p| p.addr != addr);
-        g.cfg.manual_peers.push(ManualPeer { name: if name.trim().is_empty() { addr.clone() } else { name }, addr });
-        g.cfg.clone()
-    };
-    st.save_cfg(&cfg);
+    app_state(&app).edit_cfg(|c| {
+        c.manual_peers.retain(|p| p.addr != addr);
+        c.manual_peers.push(ManualPeer { name: if name.trim().is_empty() { addr.clone() } else { name }, addr });
+    });
     Ok(())
 }
 
 #[tauri::command]
 fn remove_manual_peer(app: AppHandle, addr: String) {
-    let st = app_state(&app);
-    let cfg = {
-        let mut g = st.inner.lock().unwrap();
-        g.cfg.manual_peers.retain(|p| p.addr != addr);
-        g.cfg.clone()
-    };
-    st.save_cfg(&cfg);
+    app_state(&app).edit_cfg(|c| c.manual_peers.retain(|p| p.addr != addr));
 }
 
 #[tauri::command]
@@ -1106,13 +1138,8 @@ async fn fix_firewall(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn set_iface(app: AppHandle, ip: Option<String>) {
     let st = app_state(&app);
-    let cfg = {
-        let mut g = st.inner.lock().unwrap();
-        g.cfg.iface = ip;
-        g.cfg.clone()
-    };
-    st.log.info("I-NET-003", format!("기기 찾기 네트워크 변경 · {}", cfg.iface.clone().unwrap_or_else(|| "자동".into())));
-    st.save_cfg(&cfg);
+    let cfg = st.edit_cfg(|c| c.iface = ip);
+    st.log.info("I-NET-003", format!("기기 찾기 네트워크 변경 · {}", cfg.iface.unwrap_or_else(|| "자동".into())));
 }
 
 #[tauri::command]
@@ -1223,20 +1250,15 @@ fn handle_incoming(app: AppHandle, mut rx: mpsc::UnboundedReceiver<receive::Inco
             match ev {
                 receive::Incoming::Request { offer, from, respond } => {
                     let view = request_view(&st, &offer, from);
-                    let files: Vec<(String, u64)> = offer.entries.iter().map(|e| (e.path.clone(), e.size)).collect();
-                    let (_, title, warn) = summarize(&files);
-                    st.log.info("I-RECV-000", format!("{} 님({})의 전송 요청 · {title} · {}개 파일 · {}", offer.from_name, from.ip(), files.len(), fmt_bytes(offer.total_bytes)));
-                    if let Some(w) = &warn {
+                    let job = recv_job(&offer, "asking", "수락을 기다리는 중", None);
+                    st.log.info("I-RECV-000", format!("{} 님({})의 전송 요청 · {} · {}개 파일 · {}", offer.from_name, from.ip(), job.title, job.files, fmt_bytes(offer.total_bytes)));
+                    if let Some(w) = &job.warn {
                         st.log.warn("W-SEQ-002", format!("받을 시퀀스에 누락 프레임 · {w}"), "");
                     }
                     {
                         let mut g = st.inner.lock().unwrap();
                         g.jobs.retain(|j| j.id != offer.job_id);
-                        g.jobs.push(JobView {
-                            id: offer.job_id.clone(), kind: "recv", peer: offer.from_name.clone(), title, files: files.len(),
-                            total: offer.total_bytes, done: 0, speed: 0.0, state: "asking", message: "수락을 기다리는 중".into(),
-                            dest: None, warn, group: None, notified_problem: false,
-                        });
+                        g.jobs.push(job);
                         g.requests.push((view, respond));
                     }
                     notify(&app, &format!("{} 님의 전송 요청", offer.from_name), &format!("{}개 파일 · {}", offer.entries.len(), fmt_bytes(offer.total_bytes)));
@@ -1246,13 +1268,7 @@ fn handle_incoming(app: AppHandle, mut rx: mpsc::UnboundedReceiver<receive::Inco
                     st.log.info("I-RECV-004", format!("{} 님 다시 연결 · 이어받기 · {}", offer.from_name, dest.display()));
                     let mut g = st.inner.lock().unwrap();
                     if !g.jobs.iter().any(|j| j.id == offer.job_id) {
-                        let files: Vec<(String, u64)> = offer.entries.iter().map(|e| (e.path.clone(), e.size)).collect();
-                        let (_, title, warn) = summarize(&files);
-                        g.jobs.push(JobView {
-                            id: offer.job_id.clone(), kind: "recv", peer: offer.from_name.clone(), title, files: files.len(),
-                            total: offer.total_bytes, done: 0, speed: 0.0, state: "running", message: String::new(),
-                            dest: Some(dest.to_string_lossy().into_owned()), warn, group: None, notified_problem: false,
-                        });
+                        g.jobs.push(recv_job(&offer, "running", "", Some(dest.to_string_lossy().into_owned())));
                     }
                     if let Some(j) = g.jobs.iter_mut().find(|j| j.id == offer.job_id) {
                         j.state = "running";
@@ -1278,7 +1294,7 @@ fn handle_incoming(app: AppHandle, mut rx: mpsc::UnboundedReceiver<receive::Inco
                         }
                         st.with_job(&job_id, |j| {
                             if let Some(i) = inst {
-                                j.speed = if j.speed == 0.0 { i } else { j.speed * 0.7 + i * 0.3 };
+                                j.speed = ema(j.speed, i);
                             }
                             j.done = done.min(j.total);
                             j.state = "running";
@@ -1347,8 +1363,7 @@ fn handle_incoming(app: AppHandle, mut rx: mpsc::UnboundedReceiver<receive::Inco
 }
 
 fn request_view(st: &AppState, offer: &Offer, from: SocketAddr) -> RequestView {
-    let files: Vec<(String, u64)> = offer.entries.iter().map(|e| (e.path.clone(), e.size)).collect();
-    let (mut groups, _, _) = summarize(&files);
+    let (mut groups, _, _) = summarize(&offer_files(offer));
     groups.truncate(30);
     let g = st.inner.lock().unwrap();
     RequestView {
@@ -1436,6 +1451,7 @@ fn main() {
             };
 
             let state = Arc::new(AppState {
+                cache: Mutex::new(SlowCache::default()),
                 inner: Mutex::new(Inner {
                     cfg: cfg.clone(),
                     jobs: Vec::new(),
