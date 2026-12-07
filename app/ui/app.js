@@ -11,6 +11,26 @@ const openGroups = new Set();
 const closedGroups = new Set();
 const usable = (p) => p.compat !== 'peer_old' && p.compat !== 'me_old';
 const chosenPeers = () => (state?.peers || []).filter((p) => selected.has(p.addr));
+let openMenu = null;      // ⋯ 메뉴가 열린 기기
+let spKey = null;         // 속도 테스트 상대
+let spDisk = null;        // 속도 테스트 디스크
+const LINK = { wired: '유선', wifi: 'Wi-Fi', vpn: 'VPN', other: '' };
+const slowOf = (p) => p.last_speed && p.usual_speed && p.last_speed < p.usual_speed * 0.6;
+function speedTag(p) {
+  if (!p.last_speed) return '';
+  return `<span class="speed-tag ${slowOf(p) ? 'slow' : ''}">${mbps(p.last_speed)}${slowOf(p) ? ' · 느림' : ''}</span>`;
+}
+function peerMenu(p) {
+  const info = [p.ver ? 'v' + p.ver : '', OS[p.os] || '', p.link ? LINK[p.link] : ''].filter(Boolean).join(' · ');
+  const last = p.last_speed ? `마지막 측정 ${mbps(p.last_speed)} · ${p.last_tested}` : '아직 속도를 측정하지 않았어요';
+  return `<div class="peer-menu">
+    <div class="pm-head">${esc(p.name)}</div>
+    <button data-pm="send" data-addr="${esc(p.addr)}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>이 기기에만 보내기</button>
+    <button data-pm="speed" data-addr="${esc(p.addr)}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 14l4-4"/><path d="M3.5 18a9 9 0 1 1 17 0"/></svg>이 기기와 속도 테스트</button>
+    <button data-pm="probe" data-addr="${esc(p.addr)}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1"/></svg>연결 테스트</button>
+    <div class="pm-info">${esc(info)}<br>${esc(last)}</div>
+  </div>`;
+}
 const CHECK = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#2B2D2F" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg>';
 let tab = 'all';
 let staged = [];
@@ -64,12 +84,24 @@ function render() {
         <span class="peer-icon">${p.manual ? ICON_LINK : p.os === 'macos' ? ICON_MAC : ICON_PC}</span>
         <span class="grow">
           <span class="peer-name" style="display:block">${esc(p.name)}</span>
-          <span class="peer-meta" style="display:block">${dragOver === p.addr ? '<b class="st-ok">여기에 놓으면 이 기기에만 보내요</b>' : `${esc(OS[p.os] || p.os)} · ${p.ver ? 'v' + esc(p.ver) : esc(p.addr.split(':')[0])}${p.compat === 'peer_old' ? '<span class="ver-tag">업데이트 필요</span>' : p.compat === 'me_old' ? '<span class="ver-tag">이 PC가 옛 버전</span>' : ''}`}</span>
+          <span class="peer-meta" style="display:block">${dragOver === p.addr ? '<b class="st-ok">여기에 놓으면 이 기기에만 보내요</b>' : `${esc(OS[p.os] || p.os)} · ${p.ver ? 'v' + esc(p.ver) : esc(p.addr.split(':')[0])}${p.compat === 'peer_old' ? '<span class="ver-tag">업데이트 필요</span>' : p.compat === 'me_old' ? '<span class="ver-tag">이 PC가 옛 버전</span>' : ''}${speedTag(p)}`}</span>
         </span>
-        ${p.manual ? '' : '<span class="dot"></span>'}
       </button>
+      <button class="peer-more ${openMenu === p.addr ? 'on' : ''}" data-more="${esc(p.addr)}" aria-label="${esc(p.name)} 메뉴"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="19" cy="12" r="1.8" fill="currentColor"/></svg></button>
     </div>`;
   }).join('');
+  // ⋯ 메뉴: 사이드바 스크롤에 잘리지 않게 화면 위에 띄운다
+  const menuHost = $('peer-menu-host');
+  const mp = openMenu && state.peers.find((x) => x.addr === openMenu);
+  const btn = mp && document.querySelector(`[data-more="${CSS.escape(openMenu)}"]`);
+  if (mp && btn) {
+    const r = btn.getBoundingClientRect();
+    menuHost.innerHTML = peerMenu(mp);
+    menuHost.style.left = Math.min(r.left - 90, window.innerWidth - 240) + 'px';
+    menuHost.style.top = r.bottom + 4 + 'px';
+    menuHost.hidden = false;
+  } else { menuHost.hidden = true; menuHost.innerHTML = ''; if (openMenu && !mp) openMenu = null; }
+
   const chosen = chosenPeers();
   const single = chosen.length === 1 ? chosen[0] : null;
   const blocked = single && !usable(single);
@@ -132,6 +164,47 @@ function render() {
   renderQueue();
   renderRequest();
   renderUpdate();
+  renderHub(chosen);
+  if (view === 'speed') renderSpeed();
+}
+
+function renderHub(chosen) {
+  // 도구 카드
+  const last = state.speed_history[0];
+  $('tool-speed-stat').textContent = last ? Math.round(Math.max(last.upn, last.up1) / 1e6) : '';
+  const netBad = !!state.listen_error;
+  $('tool-net-dot').className = 'tool-dot' + (netBad ? ' bad' : '');
+  $('tool-logs-badge').hidden = !state.unseen_errors;
+  $('tool-logs-badge').textContent = `오류 ${state.unseen_errors}`;
+  $('tool-logs').classList.toggle('alert', !!state.unseen_errors);
+  $('tool-about-new').hidden = !state.update.version;
+  $('tool-about').classList.toggle('fresh', !!state.update.version);
+  // 상태바 네트워크
+  $('sb-net-dot').style.background = netBad ? 'var(--err)' : '#7DB82E';
+  $('sb-net').textContent = netBad ? '네트워크 확인 필요' : `네트워크 정상${LINK[state.me.link] ? ' · ' + LINK[state.me.link] : ''}`;
+  // 평소보다 느린 전송 안내
+  const slowJob = state.jobs.find((j) => isSlow(j));
+  $('slow-banner').hidden = !slowJob;
+  if (slowJob) {
+    const p = state.peers.find((x) => x.name === slowJob.peer);
+    $('slow-text').innerHTML = `${esc(slowJob.peer)}${slowJob.kind === 'send' ? '로 보내는' : '에게서 받는'} 속도가 평소보다 느려요 <span class="muted">(${mbps(slowJob.speed)} · 평소 ${mbps(p.usual_speed)})</span>`;
+  }
+  // 예상 시간
+  const one = chosen.length === 1 ? chosen[0] : null;
+  $('drop-sub').textContent = one && one.last_speed
+    ? `예상 속도 ${mbps(one.last_speed)} · 10 GB 약 ${dur(10e9 / one.last_speed)}`
+    : '렌더 시퀀스는 자동으로 묶어서 보내고, 끊기면 이어서 보냅니다';
+}
+function isSlow(j) {
+  if (j.state !== 'running' || !j.speed || !j.total || j.done / j.total < 0.02) return false;
+  const p = state.peers.find((x) => x.name === j.peer);
+  return !!(p && p.usual_speed && j.speed < p.usual_speed * 0.6);
+}
+function dur(sec) {
+  sec = Math.round(sec);
+  if (sec >= 3600) return `${Math.floor(sec / 3600)}시간 ${Math.round(sec % 3600 / 60)}분`;
+  if (sec >= 60) return `${Math.floor(sec / 60)}분${sec % 60 ? ' ' + (sec % 60) + '초' : ''}`;
+  return `${Math.max(1, sec)}초`;
 }
 
 function jobLook(j) {
@@ -219,7 +292,7 @@ function jobRow(j) {
           <div class="job-bottom"><span title="${esc(detail)}">${esc(detail)}</span><span class="job-state ${L.st}">${L.label}</span></div>
           ${j.warn ? `<div class="job-warn">누락 프레임: ${esc(j.warn)}</div>` : ''}
         </div>
-        <div class="job-actions">${jobActions(j)}</div>
+        <div class="job-actions">${isSlow(j) ? '<button class="why-btn" data-go="speed">왜 느리죠?</button>' : ''}${['failed', 'interrupted'].includes(j.state) ? '<button class="why-btn err" data-go="logs">해결 방법 보기</button>' : ''}${jobActions(j)}</div>
       </div>`;
 }
 
@@ -348,7 +421,22 @@ async function pick(directory) {
   return invoke('plugin:dialog|open', { options: { directory, multiple: true, title: directory ? '보낼 폴더' : '보낼 파일' } });
 }
 
-$('peers').addEventListener('click', (e) => {
+$('peers').addEventListener('click', async (e) => {
+  const more = e.target.closest('[data-more]');
+  if (more) { e.stopPropagation(); openMenu = openMenu === more.dataset.more ? null : more.dataset.more; render(); return; }
+  const pm = null;
+  if (pm) {
+    e.stopPropagation();
+    const a = pm.dataset.addr; const p = state.peers.find((x) => x.addr === a);
+    openMenu = null;
+    if (pm.dataset.pm === 'send') { selected.clear(); if (p && usable(p)) selected.add(a); render(); }
+    if (pm.dataset.pm === 'speed') { spKey = p?.key || null; go('speed'); }
+    if (pm.dataset.pm === 'probe') {
+      toast(`${p.name}에 연결해 보는 중…`);
+      try { const ms = await invoke('probe', { addr: a }); toast(`${p.name} 연결됨 · ${ms} ms`); } catch (err) { toast(`${p.name} · ${err}`); }
+    }
+    render(); return;
+  }
   const c = e.target.closest('[data-check]');
   const b = e.target.closest('[data-peer]');
   const addr = c?.dataset.check || b?.dataset.peer;
@@ -359,6 +447,19 @@ $('peers').addEventListener('click', (e) => {
     selected.has(addr) ? selected.delete(addr) : selected.add(addr);
   } else {
     selected.clear(); selected.add(addr);
+  }
+  render();
+});
+$('peer-menu-host').addEventListener('click', async (e) => {
+  const pm = e.target.closest('[data-pm]'); if (!pm) return;
+  e.stopPropagation();
+  const a = pm.dataset.addr; const p = state.peers.find((x) => x.addr === a);
+  openMenu = null;
+  if (pm.dataset.pm === 'send') { selected.clear(); if (p && usable(p)) selected.add(a); }
+  if (pm.dataset.pm === 'speed') { spKey = p?.key || null; go('speed'); }
+  if (pm.dataset.pm === 'probe') {
+    toast(`${p.name}에 연결해 보는 중…`);
+    invoke('probe', { addr: a }).then((ms) => toast(`${p.name} 연결됨 · ${ms} ms`)).catch((err) => toast(`${p.name} · ${err}`));
   }
   render();
 });
@@ -543,12 +644,14 @@ T.webview.getCurrentWebview().onDragDropEvent(async (ev) => {
 let view = 'main';
 function go(v) {
   view = v;
-  for (const id of ['main', 'logs', 'net', 'about']) $('view-' + id).hidden = id !== v;
+  for (const id of ['main', 'logs', 'net', 'about', 'speed']) $('view-' + id).hidden = id !== v;
+  if (v === 'speed') renderSpeed();
   if (v === 'logs') loadLogs();
   if (v === 'net') loadNet();
   if (v === 'about') { renderAbout(); loadNotes(); }
 }
 document.addEventListener('click', (e) => {
+  if (openMenu && !e.target.closest('#peer-menu-host') && !e.target.closest('[data-more]')) { openMenu = null; render(); }
   const b = e.target.closest('[data-go]'); if (!b) return;
   go(b.dataset.go);
 });
@@ -848,5 +951,94 @@ function versionGt(a, b) {
   for (let i = 0; i < Math.max(x.length, y.length); i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); }
   return false;
 }
+
+// ───────── 속도 테스트 ─────────
+function renderSpeed() {
+  if (!state) return;
+  const sp = state.speed;
+  const running = ['ping', 'up1', 'upn', 'down', 'disk'].includes(sp.stage);
+  const cands = state.peers.filter(usable);
+  if (!spKey || !cands.some((p) => p.key === spKey)) spKey = (chosenPeers()[0] || cands[0])?.key || null;
+  const peer = cands.find((p) => p.key === spKey);
+  $('sp-peers').innerHTML = cands.length ? cands.map((p) => `<button class="pchip ${p.key === spKey ? 'on' : ''}" data-sp="${esc(p.key)}" ${running ? 'disabled' : ''}><span class="dot"></span>${esc(p.name)}</button>`).join('') : '<span class="muted sm">측정할 수 있는 기기가 없어요</span>';
+  if (spDisk === null) spDisk = state.recent_dirs[0]?.path || '';
+  const disks = [...new Set([...(spDisk ? [spDisk] : []), ...state.recent_dirs.map((d) => d.path)])];
+  const sel = $('sp-disk');
+  const opts = `<option value="">디스크 측정 안 함</option>` + disks.map((d) => `<option value="${esc(d)}">${esc(d)}</option>`).join('') + `<option value="__pick">다른 폴더 고르기…</option>`;
+  if (sel.dataset.opts !== opts) { sel.innerHTML = opts; sel.dataset.opts = opts; }
+  sel.value = spDisk; sel.disabled = running;
+  $('sp-start').disabled = running || !peer;
+  $('sp-start').textContent = running ? '측정 중…' : sp.stage === 'done' && sp.peer_name === peer?.name ? '다시 측정' : '측정 시작';
+
+  // 보여줄 값: 측정 중이면 실시간, 끝났으면 이 기기의 마지막 기록
+  const rec = state.speed_history.find((r) => r.peer_key === spKey);
+  const cur = running || (sp.stage === 'error' && sp.peer_name === peer?.name) ? sp : rec ? { rtt: rec.rtt, up1: rec.up1, upn: rec.upn, down: rec.down, disk_write: rec.disk_write } : {};
+  const up = running && ['up1', 'upn'].includes(sp.stage) ? sp.live : (cur.upn != null ? Math.max(cur.upn, cur.up1 || 0) : null);
+  const down = running && sp.stage === 'down' ? sp.live : cur.down;
+  const pct = (v) => (v ? Math.min(100, (v / 125e6) * 100) : 0);
+  const g = (label, val, unit, p, sub, live) => `<div class="card gauge"><div class="muted xs">${label}</div><div style="display:flex;align-items:baseline;gap:6px;margin-top:6px"><span class="num gauge-val ${live ? 'live' : ''}">${val}</span><span class="muted sm">${unit}</span></div><div class="bar"><div style="width:${p}%"></div></div><div class="muted xs" style="margin-top:6px">${sub}</div></div>`;
+  const stageTxt = { ping: '응답 시간 재는 중…', up1: '보내기 측정 중 (연결 1개)…', upn: '보내기 측정 중 (연결 4개)…', down: '받기 측정 중…', disk: '디스크 측정 중…' }[sp.stage] || '';
+  $('sp-gauges').innerHTML =
+    g('보내기', up != null ? Math.round(up / 1e6) : '–', 'MB/s', pct(up), running && ['up1', 'upn'].includes(sp.stage) ? stageTxt : up != null ? (rec ? rec.when : '') : '아직 측정 전', running && ['up1', 'upn'].includes(sp.stage)) +
+    g('받기', down != null ? Math.round(down / 1e6) : '–', 'MB/s', pct(down), running && sp.stage === 'down' ? stageTxt : down != null ? '' : '아직 측정 전', running && sp.stage === 'down') +
+    g('응답 시간', cur.rtt != null ? cur.rtt.toFixed(cur.rtt < 10 ? 1 : 0) : (running ? '…' : '–'), 'ms', cur.rtt != null ? Math.min(100, cur.rtt) : 0, cur.rtt != null ? (cur.rtt < 2 ? '같은 사무실 안 · 아주 빠름' : cur.rtt < 15 ? '가까운 거리' : '먼 거리 (외부망)') : running ? stageTxt : '아직 측정 전', false);
+  const bar = (lbl, v, max, cls) => `<div class="brow"><span class="lbl">${lbl}</span><div class="bar ${cls || ''}"><div style="width:${v ? Math.min(100, v / max * 100) : 0}%"></div></div><span class="val num">${v ? mbps(v) : '–'}</span></div>`;
+  const maxU = Math.max(cur.up1 || 0, cur.upn || 0, 1);
+  $('sp-conns').innerHTML = bar('연결 1개', cur.up1, maxU * 1.1) + bar('연결 4개', cur.upn, maxU * 1.1);
+  const dpath = running ? spDisk : rec?.disk_path;
+  $('sp-disk-title').textContent = dpath ? `디스크 ${dpath}` : '디스크';
+  $('sp-diskbars').innerHTML = bar('쓰기', cur.disk_write, Math.max(cur.disk_write || 0, up || 0, 1) * 1.1, 'done');
+  const netBest = Math.max(cur.upn || 0, cur.up1 || 0);
+  $('sp-disk-note').textContent = cur.disk_write ? (cur.disk_write < netBest * 0.9 ? '네트워크보다 느려서 받는 속도를 막아요' : '받는 속도를 막지 않아요') : '받을 때 중요한 쓰기 속도만 측정해요';
+
+  // 해석
+  const v = $('sp-verdict');
+  let cls = '', title, text, est = '';
+  if (running) { title = '측정하고 있어요'; text = `${stageTxt} 10초 정도 걸려요.`; }
+  else if (sp.stage === 'error' && sp.peer_name === peer?.name) { cls = 'warn'; title = '측정하지 못했어요'; text = sp.error; }
+  else if (!rec) { title = '측정 시작을 누르세요'; text = '보내기·받기 속도, 응답 시간, 받을 디스크의 쓰기 속도를 함께 재고 무엇이 병목인지 알려드려요.'; }
+  else {
+    const net = netBest, disk = rec.disk_write, name = rec.peer_name;
+    if (disk && disk < net * 0.9) { cls = 'warn'; title = `받는 디스크가 병목이에요`; text = `네트워크는 ${mbps(net)}인데 ${rec.disk_path} 쓰기가 ${mbps(disk)}라서, 받는 속도가 디스크에 맞춰져요. SSD에 받거나 다른 저장 위치를 고르면 빨라져요.`; }
+    else if (rec.link === 'wifi') { cls = 'warn'; title = `${name}와(과) Wi-Fi로 연결돼 있어요`; text = `지금 ${mbps(net)}예요. Wi-Fi가 병목일 가능성이 커요. 유선 랜선으로 연결하면 보통 100 MB/s 이상 나와요.`; }
+    else if (rec.link === 'vpn' || rec.rtt > 15) { title = '외부망(VPN)으로 연결돼 있어요'; text = `응답 시간이 ${rec.rtt.toFixed(0)} ms라 연결 하나로는 속도가 덜 나와요. 연결 4개일 때 ${mbps(rec.upn)}로, 연결 1개(${mbps(rec.up1)})보다 ${(rec.upn / Math.max(rec.up1, 1)).toFixed(1)}배예요. 한계는 양쪽 인터넷 속도예요.`; }
+    else if (net >= 90e6) { cls = 'good'; title = `${name}와(과) 최고 속도에 가깝게 연결돼 있어요`; text = `병목은 네트워크(1 Gbps 유선)예요${disk ? '. 디스크는 충분히 빨라요' : ''}. 더 빠르게 하려면 10 GbE 장비가 필요해요.`; }
+    else if (net >= 40e6) { title = '보통 속도예요'; text = `${mbps(net)}예요. 1 Gbps 유선이면 110 MB/s 가까이 나와야 해요. 중간 허브·공유기, 랜선 규격(Cat5e 이상)을 확인해 보세요.`; }
+    else { cls = 'warn'; title = '느린 편이에요'; text = `${mbps(net)}예요. Wi-Fi 신호, 공유기, 랜선 연결 상태를 확인해 보세요.`; }
+    const eff = disk ? Math.min(net, disk) : net;
+    if (eff > 0) est = `<div class="est"><span>10 GB → <b class="num">약 ${dur(10e9 / eff)}</b></span><span>50 GB → <b class="num">약 ${dur(50e9 / eff)}</b></span><span>100 GB → <b class="num">약 ${dur(100e9 / eff)}</b></span></div>`;
+  }
+  v.className = 'verdict ' + cls;
+  v.innerHTML = `<div class="verdict-icon"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#2B2D2F" stroke-width="2.2" aria-hidden="true"><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/><circle cx="12" cy="12" r="4"/></svg></div><div class="grow"><div class="verdict-title">${esc(title)}</div><div class="verdict-text">${esc(text)}</div>${est}</div>`;
+
+  // 기록
+  const hist = state.speed_history;
+  $('sp-history').innerHTML = hist.length ? hist.slice(0, 8).map((r) => {
+    const best = Math.max(r.upn, r.up1);
+    return `<div class="hrow"><div class="top"><span style="font-weight:600">${esc(r.peer_name)}</span><span class="num" style="font-weight:700;color:${best >= 80e6 ? 'var(--green-ink)' : 'var(--warn)'}">${mbps(best)}</span></div><div class="bot"><span>${esc(r.when)}</span><span>${LINK[r.link] || ''}${r.rtt > 15 ? ' · 외부' : ''}</span></div></div>`;
+  }).join('') : '<div class="muted sm" style="margin-top:8px">아직 기록이 없어요</div>';
+  // 같은 기기 직전 측정과 비교
+  let note = '';
+  if (hist.length >= 2) {
+    const [a, ...rest] = hist; const b = rest.find((r) => r.peer_key === a.peer_key);
+    if (b && Math.max(a.upn, a.up1) < Math.max(b.upn, b.up1) * 0.6) note = `${a.peer_name} 측정값이 직전(${b.when})보다 크게 낮아요. ${a.link === 'wifi' ? '공유기 위치나 Wi-Fi 채널을' : '랜선과 공유기를'} 확인해 보세요.`;
+  }
+  $('sp-history-note').textContent = note;
+}
+$('sp-peers').addEventListener('click', (e) => { const b = e.target.closest('[data-sp]'); if (!b) return; spKey = b.dataset.sp; renderSpeed(); });
+$('sp-disk').addEventListener('change', async (e) => {
+  if (e.target.value === '__pick') {
+    const d = await invoke('plugin:dialog|open', { options: { directory: true, multiple: false, title: '측정할 디스크(폴더)' } });
+    spDisk = d || spDisk;
+  } else spDisk = e.target.value;
+  renderSpeed();
+});
+$('sp-start').onclick = async () => {
+  const p = state.peers.find((x) => x.key === spKey);
+  if (!p) return;
+  try { await invoke('speed_test', { peerKey: p.key, peerName: p.name, peerAddr: p.addr, diskPath: spDisk || null }); }
+  catch (e) { toast(String(e)); }
+  refresh();
+};
 
 loop();

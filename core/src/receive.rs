@@ -180,6 +180,11 @@ async fn handle<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 
     let mut magic = [0u8; 8];
     rd.read_exact(&mut magic).await?;
+    if &magic == crate::speed::MAGIC_SPEED {
+        // 속도 측정: 수락을 묻지 않고 메모리 데이터만 주고받는다
+        let _ = crate::speed::serve(&mut rd, &mut wr).await;
+        return Ok(());
+    }
     if &magic != MAGIC {
         bail!("SID Share 연결이 아님");
     }

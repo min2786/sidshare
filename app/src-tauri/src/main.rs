@@ -135,6 +135,39 @@ struct RequestView {
     suggested: Option<String>,
 }
 
+/// 속도 측정 기록 (speedtests.json)
+#[derive(Serialize, Deserialize, Clone)]
+struct SpeedRecord {
+    when: String,
+    peer_key: String,
+    peer_name: String,
+    /// 응답 시간 ms
+    rtt: f64,
+    /// 보내기 (연결 1개 / 4개), 받기 — 바이트/초
+    up1: f64,
+    upn: f64,
+    down: f64,
+    /// 이 PC 쪽 연결 방식: wired | wifi | vpn | other
+    link: String,
+    disk_path: Option<String>,
+    /// 디스크 쓰기 바이트/초
+    disk_write: Option<f64>,
+}
+
+#[derive(Serialize, Clone, Default)]
+struct SpeedView {
+    /// idle | ping | up1 | upn | down | disk | done | error
+    stage: String,
+    peer_name: String,
+    live: f64,
+    rtt: Option<f64>,
+    up1: Option<f64>,
+    upn: Option<f64>,
+    down: Option<f64>,
+    disk_write: Option<f64>,
+    error: String,
+}
+
 #[derive(Serialize)]
 struct PeerView {
     id: String,
@@ -146,6 +179,15 @@ struct PeerView {
     ver: String,
     /// ok | peer_old | me_old | unknown
     compat: &'static str,
+    /// 기록 구분용 (자동 발견 기기는 ID, 직접 연결은 주소)
+    key: String,
+    /// 이 PC의 연결 방식 (마지막 측정 기준)
+    link: Option<String>,
+    /// 마지막 측정 보내기 속도 (바이트/초)
+    last_speed: Option<f64>,
+    /// 평소 속도 (최근 측정 중간값)
+    usual_speed: Option<f64>,
+    last_tested: Option<String>,
 }
 
 fn compat_of(pv: u32) -> &'static str {
@@ -195,11 +237,15 @@ struct Snapshot {
     installed_on: Option<String>,
     /// 화면을 이 페이지로 열기 (트레이 메뉴 등에서 요청)
     open_view: Option<String>,
+    speed: SpeedView,
+    speed_history: Vec<SpeedRecord>,
 }
 
 #[derive(Serialize)]
 struct MeView {
     name: String,
+    /// 이 PC의 연결 방식: wired | wifi | vpn | other
+    link: String,
     ip: String,
     port: u16,
     version: String,
@@ -229,6 +275,8 @@ struct Inner {
     open_view: Option<String>,
     /// 탐색기 "바로 보내기" 요청 모으기: 주소 → (이름, 파일들, 마지막 요청 시각)
     direct: HashMap<String, (String, Vec<String>, Instant)>,
+    speed: SpeedView,
+    speed_history: Vec<SpeedRecord>,
 }
 
 struct AppState {
@@ -539,11 +587,22 @@ fn get_state(st: State<Arc<AppState>>) -> Snapshot {
     let staged = std::mem::take(&mut g.staged);
     let mut peers: Vec<PeerView> = peers_live
         .into_iter()
-        .map(|p| PeerView { compat: compat_of(p.pv), id: p.id, name: p.name, os: p.os, addr: p.addr.to_string(), manual: false, ver: p.ver })
+        .map(|p| PeerView { compat: compat_of(p.pv), key: p.id.clone(), id: p.id, name: p.name, os: p.os, addr: p.addr.to_string(), manual: false, ver: p.ver, link: None, last_speed: None, usual_speed: None, last_tested: None })
         .collect();
     for m in &g.cfg.manual_peers {
         if !peers.iter().any(|p| p.addr == m.addr) {
-            peers.push(PeerView { id: format!("manual:{}", m.addr), name: m.name.clone(), os: "manual".into(), addr: m.addr.clone(), manual: true, ver: String::new(), compat: "unknown" });
+            peers.push(PeerView { id: format!("manual:{}", m.addr), key: m.addr.clone(), name: m.name.clone(), os: "manual".into(), addr: m.addr.clone(), manual: true, ver: String::new(), compat: "unknown", link: None, last_speed: None, usual_speed: None, last_tested: None });
+        }
+    }
+    for p in peers.iter_mut() {
+        let recs: Vec<&SpeedRecord> = g.speed_history.iter().filter(|r| r.peer_key == p.key).collect();
+        if let Some(last) = recs.last() {
+            p.last_speed = Some(last.upn.max(last.up1));
+            p.link = Some(last.link.clone());
+            p.last_tested = Some(last.when.clone());
+            let mut v: Vec<f64> = recs.iter().rev().take(5).map(|r| r.upn.max(r.up1)).collect();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            p.usual_speed = Some(v[v.len() / 2]);
         }
     }
     // 같은 네트워크에 이 PC보다 새 버전을 쓰는 PC가 있으면 업데이트 권유
@@ -555,7 +614,7 @@ fn get_state(st: State<Arc<AppState>>) -> Snapshot {
         .max_by(|a, b| sidshare_core::version_cmp(a, b));
     let ip = g.cfg.iface.clone().unwrap_or_else(|| local_ip_address::local_ip().map(|i| i.to_string()).unwrap_or_else(|_| "-".into()));
     Snapshot {
-        me: MeView { name: g.cfg.name.clone(), ip, port: DEFAULT_PORT, version: env!("CARGO_PKG_VERSION").into(), os: sidshare_core::this_os() },
+        me: MeView { link: net::interfaces().into_iter().find(|i| i.ip == ip).map(|i| i.kind.to_string()).unwrap_or_else(|| "other".into()), name: g.cfg.name.clone(), ip, port: DEFAULT_PORT, version: env!("CARGO_PKG_VERSION").into(), os: sidshare_core::this_os() },
         peers,
         jobs: g.jobs.iter().rev().cloned().collect(),
         requests: g.requests.iter().map(|r| r.0.clone()).collect(),
@@ -570,6 +629,8 @@ fn get_state(st: State<Arc<AppState>>) -> Snapshot {
         last_checked: g.cfg.last_checked.clone(),
         installed_on: g.cfg.version_since.as_ref().filter(|(v, _)| v == env!("CARGO_PKG_VERSION")).map(|(_, d)| d.clone()),
         open_view: g.open_view.take(),
+        speed: g.speed.clone(),
+        speed_history: g.speed_history.iter().rev().take(20).cloned().collect(),
     }
 }
 
@@ -735,6 +796,129 @@ fn respond(app: AppHandle, id: String, dir: Option<String>, remember: bool, skip
 #[tauri::command]
 fn reveal(app: AppHandle, path: String) {
     let _ = app.opener().reveal_item_in_dir(&path).or_else(|_| app.opener().open_path(&path, None::<&str>));
+}
+
+/// 기기 간 속도 측정 (+ 받을 디스크 쓰기 속도). 약 10~13초.
+#[tauri::command]
+async fn speed_test(app: AppHandle, peer_key: String, peer_name: String, peer_addr: String, disk_path: Option<String>) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering as AO};
+    let st = app_state(&app);
+    let addr: SocketAddr = peer_addr.parse().map_err(|_| "주소 형식 오류".to_string())?;
+    {
+        let mut g = st.inner.lock().unwrap();
+        if matches!(g.speed.stage.as_str(), "ping" | "up1" | "upn" | "down" | "disk") {
+            return Err("이미 측정 중이에요".into());
+        }
+        if g.jobs.iter().any(|j| matches!(j.state, "running" | "connecting" | "retrying")) {
+            return Err("진행 중인 전송이 있어요. 끝난 뒤에 측정하면 정확해요".into());
+        }
+        g.speed = SpeedView { stage: "ping".into(), peer_name: peer_name.clone(), ..Default::default() };
+    }
+    st.log.info("I-SPD-000", format!("속도 측정 시작 · {peer_name} ({peer_addr})"));
+    let st2 = st.clone();
+    tauri::async_runtime::spawn(async move {
+        let set = |f: &dyn Fn(&mut SpeedView)| f(&mut st2.inner.lock().unwrap().speed);
+        // 실시간 속도 표시
+        let live = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let live = live.clone();
+            let stop = stop.clone();
+            let st3 = st2.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut prev = 0u64;
+                let mut t = Instant::now();
+                while !stop.load(AO::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let now = live.load(AO::Relaxed);
+                    let rate = now.saturating_sub(prev) as f64 / t.elapsed().as_secs_f64();
+                    prev = now;
+                    t = Instant::now();
+                    st3.inner.lock().unwrap().speed.live = rate;
+                }
+            });
+        }
+        let result: Result<SpeedRecord, String> = async {
+            let (rtt, local_ip) = sidshare_core::speed::ping(addr, 10).await.map_err(|e| format!("{e:#}"))?;
+            set(&|v| { v.rtt = Some(rtt); v.stage = "up1".into(); });
+            let up1 = sidshare_core::speed::upload(addr, 1, 2500, live.clone()).await.map_err(|e| format!("{e:#}"))?;
+            set(&|v| { v.up1 = Some(up1); v.stage = "upn".into(); });
+            let upn = sidshare_core::speed::upload(addr, 4, 3000, live.clone()).await.map_err(|e| format!("{e:#}"))?;
+            set(&|v| { v.upn = Some(upn); v.stage = "down".into(); });
+            let down = sidshare_core::speed::download(addr, 4, 3000, live.clone()).await.map_err(|e| format!("{e:#}"))?;
+            set(&|v| { v.down = Some(down); v.live = 0.0; });
+            let mut disk_write = None;
+            if let Some(d) = disk_path.clone() {
+                set(&|v| v.stage = "disk".into());
+                disk_write = tauri::async_runtime::spawn_blocking(move || disk_write_speed(std::path::Path::new(&d))).await.ok().and_then(|r| r.ok());
+                set(&|v| v.disk_write = disk_write);
+            }
+            let ip = local_ip.to_string();
+            let link = net::interfaces().into_iter().find(|i| i.ip == ip).map(|i| i.kind.to_string()).unwrap_or_else(|| "other".into());
+            Ok(SpeedRecord {
+                when: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+                peer_key: peer_key.clone(),
+                peer_name: peer_name.clone(),
+                rtt,
+                up1,
+                upn,
+                down,
+                link,
+                disk_path: disk_path.clone(),
+                disk_write,
+            })
+        }
+        .await;
+        stop.store(true, AO::Relaxed);
+        match result {
+            Ok(rec) => {
+                st2.log.info("I-SPD-001", format!(
+                    "속도 측정 · {} · 보내기 {:.0} MB/s (연결 1개 {:.0}) · 받기 {:.0} MB/s · 응답 {:.1} ms{}",
+                    rec.peer_name, rec.upn / 1e6, rec.up1 / 1e6, rec.down / 1e6, rec.rtt,
+                    rec.disk_write.map(|d| format!(" · 디스크 쓰기 {:.0} MB/s", d / 1e6)).unwrap_or_default()
+                ));
+                let mut g = st2.inner.lock().unwrap();
+                g.speed.stage = "done".into();
+                g.speed.live = 0.0;
+                g.speed_history.push(rec);
+                let n = g.speed_history.len();
+                if n > 200 {
+                    g.speed_history.drain(0..n - 200);
+                }
+                let _ = std::fs::write(st2.dir.join("speedtests.json"), serde_json::to_vec_pretty(&g.speed_history).unwrap_or_default());
+            }
+            Err(e) => {
+                st2.log.warn("W-SPD-001", format!("속도 측정 실패 · {peer_name}"), e.clone());
+                let mut g = st2.inner.lock().unwrap();
+                g.speed.stage = "error".into();
+                g.speed.live = 0.0;
+                g.speed.error = e;
+            }
+        }
+    });
+    Ok(())
+}
+
+/// 디스크 쓰기 속도: 최대 1GB 또는 3초 동안 써서 디스크에 확실히 기록(sync)한 뒤 지운다
+fn disk_write_speed(dir: &std::path::Path) -> std::io::Result<f64> {
+    use std::io::Write;
+    let path = dir.join(".sidshare-speedtest.tmp");
+    let buf = vec![0x3Cu8; 8 << 20];
+    let start = Instant::now();
+    let mut written = 0u64;
+    let r = (|| {
+        let mut f = std::fs::File::create(&path)?;
+        while written < (1u64 << 30) && start.elapsed() < Duration::from_secs(3) {
+            f.write_all(&buf)?;
+            written += buf.len() as u64;
+        }
+        f.sync_all()?;
+        Ok::<_, std::io::Error>(())
+    })();
+    let secs = start.elapsed().as_secs_f64();
+    let _ = std::fs::remove_file(&path);
+    r?;
+    Ok(written as f64 / secs.max(0.001))
 }
 
 #[tauri::command]
@@ -1264,6 +1448,8 @@ fn main() {
                     blocked_by_old: None,
                     open_view: None,
                     direct: HashMap::new(),
+                    speed: SpeedView { stage: "idle".into(), ..Default::default() },
+                    speed_history: std::fs::read(dir.join("speedtests.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
                 }),
                 dir: dir.clone(),
                 peers,
@@ -1477,7 +1663,7 @@ fn main() {
             get_state, send_paths, send_paths_multi, path_summary, pause_job, resume_job, remove_job, respond, reveal, set_name, add_manual_peer, remove_manual_peer, free_space,
             get_logs, open_log_dir, export_logs, send_logs,
             net_check, fix_firewall, set_iface, probe, restart_app,
-            check_update, install_update, open_releases, set_update_mode, open_installer, open_all_releases
+            check_update, install_update, open_releases, speed_test, set_update_mode, open_installer, open_all_releases
         ])
         .run(tauri::generate_context!())
         .expect("SID Share 실행 실패");

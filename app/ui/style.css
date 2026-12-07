@@ -356,3 +356,84 @@ button { cursor: pointer; }
 .about-body { align-items: flex-start; }
 .about-left > .card { flex: none; }
 .about-notes { max-height: none; overflow: visible; }
+
+/* 도구 카드 */
+.tools { border-top: 1px solid var(--line2); padding-top: 10px; margin-top: 4px; }
+.tools-head { font-size: 11.5px; font-weight: 700; color: var(--muted); padding: 0 8px 6px; }
+.tools-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.tool { display: flex; flex-direction: column; gap: 6px; padding: 10px; border-radius: 10px; border: 1px solid var(--line); background: #fff; text-align: left; color: var(--ink); }
+.tool:hover { background: var(--bg); }
+.tool-top { display: flex; align-items: center; justify-content: space-between; min-height: 18px; }
+.tool-name { font-size: 12.5px; font-weight: 600; }
+.tool-stat { font-size: 11px; color: var(--green-ink); font-weight: 700; }
+.tool-dot { width: 8px; height: 8px; border-radius: 50%; background: #7DB82E; }
+.tool-dot.bad { background: var(--err); }
+.tool-dot.warn { background: #E8A15C; }
+.tool.alert { border-color: #F2BDB8; background: #FFF7F6; }
+.tool.fresh { border-color: #DCE9B4; background: linear-gradient(135deg, #F3F9E6, #FCF8DD); }
+.tool-new { font-size: 10.5px; font-weight: 700; color: #3F6610; }
+
+/* 기기 속도 배지·메뉴 */
+.speed-tag { font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 999px; background: #EAF5D6; color: #3F6610; margin-left: 4px; white-space: nowrap; }
+.speed-tag.slow { background: var(--warn-bg); color: var(--warn); }
+.peer-row { position: relative; }
+.peer-more { width: 30px; height: 30px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); display: flex; align-items: center; justify-content: center; flex: none; margin-right: 4px; }
+.peer-more:hover, .peer-more.on { background: var(--line2); }
+.peer-menu-host { position: fixed; z-index: 40; }
+.peer-menu { width: 230px; background: #fff; border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 12px 30px rgba(30,34,26,.18); padding: 6px; }
+.peer-menu .pm-head { padding: 6px 10px 4px; font-size: 11px; color: var(--muted); }
+.peer-menu button { width: 100%; display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 0; border-radius: 8px; background: transparent; font-size: 13px; color: var(--ink); text-align: left; }
+.peer-menu button:hover { background: var(--sel); }
+.peer-menu .pm-info { padding: 6px 10px; font-size: 11.5px; color: var(--muted); line-height: 1.5; border-top: 1px solid var(--line2); margin-top: 4px; }
+
+/* 느림 안내 */
+.slow-banner { display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-radius: 12px; background: #FFF8F1; border: 1px solid #F3D2AE; font-size: 13px; flex: none; }
+.slow-icon { width: 26px; height: 26px; border-radius: 50%; background: var(--warn-bg); color: var(--warn); display: flex; align-items: center; justify-content: center; font-weight: 800; flex: none; }
+.why-btn { height: 30px; padding: 0 10px; border: 1px solid #F3D2AE; border-radius: 8px; background: #fff; font-size: 12px; font-weight: 600; color: var(--warn); white-space: nowrap; }
+.why-btn.err { border-color: #F2BDB8; color: var(--err); }
+
+/* 상태바 링크 */
+.sb-link { border: 0; background: transparent; display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 6px; font-size: 11.5px; color: var(--ink); }
+.sb-link:hover { background: var(--bg); }
+.sb-link .dot { width: 7px; height: 7px; }
+.statusbar { gap: 4px; padding: 0 10px; }
+
+/* 속도 테스트 화면 */
+.speed-body { flex: 1; min-height: 0; display: flex; gap: 18px; padding: 18px; overflow-y: auto; align-items: flex-start; }
+.speed-left { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+.speed-right { width: 300px; flex: none; display: flex; flex-direction: column; gap: 12px; }
+.speed-setup { display: flex; align-items: flex-end; gap: 14px; }
+.peer-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.pchip { height: 34px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line); background: #fff; font-size: 13px; font-weight: 500; display: flex; align-items: center; gap: 6px; }
+.pchip.on { border-color: #B9D77F; background: var(--sel); }
+.pchip:disabled { opacity: .5; cursor: not-allowed; }
+.sp-disk { width: 220px; flex: none; }
+.sp-disk select { margin-top: 8px; width: 100%; height: 36px; border: 1px solid #D9DCD3; border-radius: 9px; padding: 0 10px; font: inherit; font-size: 13px; background: #fff; }
+.gauges { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.gauge-val { font-size: 34px; font-weight: 700; letter-spacing: -1px; }
+.gauge-val.live { animation: breath 1s ease-in-out infinite; }
+.gauge .bar { height: 6px; margin-top: 10px; }
+.sp-row { display: flex; gap: 12px; }
+.sp-diskcard { width: 300px; flex: none; }
+.bars { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.brow { display: flex; align-items: center; gap: 12px; font-size: 12.5px; }
+.brow .lbl { width: 72px; flex: none; color: var(--ink2); }
+.brow .bar { flex: 1; height: 10px; margin: 0; border-radius: 5px; }
+.brow .val { width: 82px; text-align: right; font-weight: 700; }
+.verdict { border-radius: 14px; padding: 16px 18px; display: flex; gap: 14px; align-items: flex-start; background: #fff; border: 1px solid var(--line); }
+.verdict.good { background: linear-gradient(90deg, #EEF7DC, #FBF4C8); border-color: #DCE9B4; }
+.verdict.warn { background: #FFF8F1; border-color: #F3D2AE; }
+.verdict-icon { width: 34px; height: 34px; border-radius: 10px; background: var(--grad); display: flex; align-items: center; justify-content: center; flex: none; }
+.verdict-title { font-size: 14px; font-weight: 700; }
+.verdict-text { font-size: 12.5px; color: var(--ink2); margin-top: 4px; line-height: 1.6; }
+.est { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.est span { font-size: 12px; padding: 5px 10px; border-radius: 999px; background: #fff; border: 1px solid var(--line); }
+.hrow { padding: 9px 0; border-bottom: 1px solid #F0F2EC; }
+.hrow:last-child { border-bottom: 0; }
+.hrow .top { display: flex; justify-content: space-between; font-size: 12.5px; }
+.hrow .bot { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+.speed-setup { flex-wrap: wrap; }
+.speed-setup > .grow { flex: 1 1 100%; }
+.speed-setup .sp-disk { flex: 1; width: auto; }
+.peer-meta { display: flex !important; flex-wrap: wrap; align-items: center; gap: 2px 0; }
