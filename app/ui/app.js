@@ -902,6 +902,7 @@ function renderAbout() {
   $('ab-check').hidden = !!u.version && !checking;
   $('ab-check').disabled = checking;
   $('ab-modes').innerHTML = MODES.map(([id, t, d]) => `<button class="mode ${state.update_mode === id ? 'on' : ''}" data-mode="${id}"><span class="radio"></span><span class="grow"><span class="mode-title">${t}</span><span class="mode-desc">${d}</span></span></button>`).join('');
+  $('ab-autostart').checked = state.autostart !== false;
   $('ab-last').textContent = checking ? '확인 중' : state.last_checked ? `마지막 확인: ${state.last_checked}` : '아직 확인한 적 없어요';
   renderNotes();
 }
@@ -917,6 +918,10 @@ $('ab-check').onclick = checkNow;
 $('ab-update').onclick = () => startUpdate();
 $('ab-installer').onclick = () => invoke('open_installer');
 $('ab-all').onclick = () => invoke('open_all_releases');
+$('ab-autostart').onchange = async (e) => {
+  try { await invoke('set_autostart', { on: e.target.checked }); } catch (err) { e.target.checked = !e.target.checked; console.error(err); }
+  await refresh(); renderAbout();
+};
 $('ab-modes').addEventListener('click', async (e) => {
   const b = e.target.closest('[data-mode]'); if (!b) return;
   await invoke('set_update_mode', { mode: b.dataset.mode });

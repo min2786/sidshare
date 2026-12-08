@@ -170,6 +170,9 @@ button { cursor: pointer; }
 .log-link:hover { background: var(--bg); }
 .err-badge { font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: var(--err-bg); color: var(--err); }
 .check.tight { margin-top: 8px; }
+.check.flat { margin: 6px 0 0; align-items: flex-start; gap: 10px; cursor: pointer; }
+.check.flat input { margin-top: 2px; flex: none; }
+.check.flat .mode-title, .check.flat .mode-desc { display: block; }
 
 .page { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .page-head { height: 56px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 18px; background: #fff; border-bottom: 1px solid var(--line); }

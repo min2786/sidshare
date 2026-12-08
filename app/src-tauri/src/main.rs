@@ -44,6 +44,13 @@ struct Config {
     /// 지금 버전을 처음 실행한 날 (설치일로 표시)
     #[serde(default)]
     version_since: Option<(String, String)>,
+    /// 컴퓨터를 켤 때 자동 실행 (기본: 켬)
+    #[serde(default = "yes")]
+    autostart: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn default_update_mode() -> String {
@@ -62,6 +69,7 @@ impl Default for Config {
             update_mode: default_update_mode(),
             last_checked: None,
             version_since: None,
+            autostart: true,
         }
     }
 }
@@ -233,6 +241,7 @@ struct Snapshot {
     /// 이 PC가 옛 버전이라 막힌 적이 있으면 상대 버전
     blocked_by_old: Option<String>,
     update_mode: String,
+    autostart: bool,
     last_checked: Option<String>,
     installed_on: Option<String>,
     /// 화면을 이 페이지로 열기 (트레이 메뉴 등에서 요청)
@@ -678,6 +687,7 @@ fn get_state(st: State<Arc<AppState>>) -> Snapshot {
         newest_peer,
         blocked_by_old: g.blocked_by_old.clone(),
         update_mode: g.cfg.update_mode.clone(),
+        autostart: g.cfg.autostart,
         last_checked: g.cfg.last_checked.clone(),
         installed_on: g.cfg.version_since.as_ref().filter(|(v, _)| v == env!("CARGO_PKG_VERSION")).map(|(_, d)| d.clone()),
         open_view: g.open_view.take(),
@@ -971,6 +981,24 @@ fn disk_write_speed(dir: &std::path::Path) -> std::io::Result<f64> {
     let _ = std::fs::remove_file(&path);
     r?;
     Ok(written as f64 / secs.max(0.001))
+}
+
+/// 컴퓨터를 켤 때 자동 실행 (윈도우: 시작 프로그램, 맥: 로그인 항목)
+fn apply_autostart(app: &AppHandle, on: bool) -> Result<(), String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let al = app.autolaunch();
+    let now = al.is_enabled().unwrap_or(false);
+    let r = if on && !now { al.enable() } else if !on && now { al.disable() } else { Ok(()) };
+    r.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
+    apply_autostart(&app, on)?;
+    let st = app_state(&app);
+    st.edit_cfg(|c| c.autostart = on);
+    st.log.info("I-APP-004", format!("컴퓨터 켤 때 자동 실행 · {}", if on { "켬" } else { "끔" }));
+    Ok(())
 }
 
 #[tauri::command]
@@ -1423,6 +1451,7 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--autostart"])))
         .setup(|app| {
             let handle = app.handle().clone();
             let dir = app.path().app_config_dir()?;
@@ -1474,6 +1503,13 @@ fn main() {
             state.save_cfg(&cfg);
             app.manage(state.clone());
             let start_args: Vec<String> = std::env::args().collect();
+            if let Err(e) = apply_autostart(&handle, cfg.autostart) {
+                state.log.warn("W-APP-004", format!("자동 실행 설정 실패 · {e}"), "");
+            }
+            // 컴퓨터를 켤 때 자동 실행된 경우엔 창 없이 트레이에서 대기
+            if !start_args.iter().any(|a| a == "--autostart") {
+                show_main(&handle);
+            }
             queue_direct(&state, &start_args);
 
             // 탐색기 "바로 보내기" 요청 처리: 마지막 요청 후 0.7초 동안 더 없으면 묶어서 보낸다
@@ -1679,7 +1715,7 @@ fn main() {
             get_state, send_paths, send_paths_multi, path_summary, pause_job, resume_job, remove_job, respond, reveal, set_name, add_manual_peer, remove_manual_peer, free_space,
             get_logs, open_log_dir, export_logs, send_logs,
             net_check, fix_firewall, set_iface, probe, restart_app,
-            check_update, install_update, open_releases, speed_test, set_update_mode, open_installer, open_all_releases
+            set_autostart, check_update, install_update, open_releases, speed_test, set_update_mode, open_installer, open_all_releases
         ])
         .run(tauri::generate_context!())
         .expect("SID Share 실행 실패");

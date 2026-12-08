@@ -25,4 +25,6 @@
   DeleteRegKey HKCU "Software\Classes\*\shell\SIDShare.Send"
   DeleteRegKey HKCU "Software\Classes\Directory\shell\SIDShare.Send"
   DeleteRegKey HKCU "Software\Classes\SIDShare.SendMenu"
+  ; 컴퓨터를 켤 때 자동 실행 항목
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "SID Share"
 !macroend
