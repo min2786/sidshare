@@ -104,6 +104,16 @@ input[type=file] { display: none; }
   <div class="warn err" id="home-err" hidden></div>
 </main>
 
+<!-- 휴대폰이 고른 파일을 준비하는 중 -->
+<main id="v-prep" hidden>
+  <div class="card center" style="padding:28px 16px">
+    <div class="dots"><span></span><span></span><span></span></div>
+    <h1 style="font-size:19px;margin-top:10px">고른 파일을 준비하는 중</h1>
+    <div class="sub">휴대폰이 사진·영상을 꺼내는 중이에요.<br>많이 고르면 1~2분 걸릴 수 있어요. 화면을 끄지 마세요.</div>
+    <div class="stack"><button class="btn plain" id="prep-cancel">돌아가기</button></div>
+  </div>
+</main>
+
 <!-- 보내는 중 -->
 <main id="v-send" hidden>
   <div><h1 id="send-title">PC로 보내는 중</h1><div class="sub" id="send-sub"></div></div>
@@ -148,8 +158,8 @@ let token = store.get('sid-token');
 let pcName = '';
 
 function show(v) {
-  for (const x of ['code', 'wait', 'home', 'send', 'done']) $('v-' + x).hidden = x !== v;
-  $('foot').hidden = v === 'code' || v === 'wait';
+  for (const x of ['code', 'wait', 'home', 'prep', 'send', 'done']) $('v-' + x).hidden = x !== v;
+  $('foot').hidden = v === 'code' || v === 'wait' || v === 'prep';
 }
 function setPc(n) { pcName = n || pcName; $('pc').textContent = pcName; $('pc').hidden = !pcName; }
 
@@ -215,9 +225,22 @@ function renderShared(list) {
 }
 
 // ── 보내기 ──
-$('pick-media').onclick = () => $('in-media').click();
-$('pick-files').onclick = () => $('in-files').click();
-for (const id of ['in-media', 'in-files']) $(id).onchange = (e) => { const fs = [...e.target.files]; e.target.value = ''; if (fs.length) send(fs); };
+// 고르기 창이 닫힌 뒤 휴대폰이 파일을 꺼내는 동안(사진·영상이 많으면 오래 걸림) 화면이 멈춘 것처럼 보이지 않게
+let picking = false;
+function startPick(id) { picking = true; $(id).click(); }
+function afterPicker() {
+  if (!picking) return;
+  setTimeout(() => { if (picking && !$('v-home').hidden) show('prep'); }, 400);
+}
+window.addEventListener('focus', afterPicker);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') afterPicker(); });
+$('pick-media').onclick = () => startPick('in-media');
+$('pick-files').onclick = () => startPick('in-files');
+$('prep-cancel').onclick = () => { picking = false; show('home'); };
+for (const id of ['in-media', 'in-files']) {
+  $(id).onchange = (e) => { const fs = [...e.target.files]; e.target.value = ''; picking = false; if (fs.length) send(fs); else show('home'); };
+  $(id).addEventListener('cancel', () => { picking = false; if (!$('v-prep').hidden) show('home'); });
+}
 
 let job = null;
 let wake = null;
@@ -226,13 +249,15 @@ async function keepAwake(on) {
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && job && !job.done) { keepAwake(true); job.kick?.(); } });
 
+const WORKERS = 5; // 작은 파일이 많을 때 왕복 대기 시간을 줄이려고 여러 개를 함께 보낸다
 async function send(files) {
+  picking = false;
   const total = files.reduce((a, f) => a + f.size, 0);
-  job = { files, total, offs: files.map(() => 0), cur: 0, part: 0, started: Date.now(), samples: [], cancelled: false, done: false, xhr: null };
+  job = { files, total, offs: files.map(() => 0), parts: new Map(), xhrs: new Set(), started: Date.now(), samples: [], cancelled: false, done: false };
   $('send-title').textContent = 'PC로 보내는 중';
-  $('send-sub').textContent = `${files.length}개 · ${bytes(total)}`;
+  $('send-sub').textContent = `${files.length.toLocaleString('ko-KR')}개 · ${bytes(total)}`;
   $('send-warn').className = 'warn'; $('send-warn').textContent = '화면을 끄거나 다른 앱으로 가면 잠깐 멈춰요. 돌아오면 멈춘 곳부터 이어서 보내요.';
-  show('send'); keepAwake(true); draw();
+  show('send'); keepAwake(true); draw(true);
   const me = job;
   let wait = 1000;
   for (;;) {
@@ -242,24 +267,37 @@ async function send(files) {
       if (r.status === 401) { token = null; store.set('sid-token', null); keepAwake(false); codeScreen('PC와 연결이 끊겼어요. PC 화면의 QR을 다시 찍으세요.'); return; }
       if (!r.id) throw new Error(r.error || 'start');
       me.id = r.id; me.dest = r.dest; me.offs = r.offsets;
-      for (let i = 0; i < files.length; i++) {
-        me.cur = i;
-        while (me.offs[i] < files[i].size) {
-          if (me.cancelled) return;
-          const off = me.offs[i];
-          const res = await put(me, i, off, files[i].slice(off, Math.min(off + CHUNK, files[i].size)));
-          me.offs[i] = res.len; me.part = 0;
-          wait = 1000; okMsg();
-          draw();
+      let next = 0;
+      let failed = null;
+      const worker = async () => {
+        while (!failed && !me.cancelled) {
+          const i = next++;
+          if (i >= files.length) return;
+          try {
+            while (me.offs[i] < files[i].size) {
+              if (me.cancelled || failed) return;
+              const off = me.offs[i];
+              const res = await put(me, i, off, files[i].slice(off, Math.min(off + CHUNK, files[i].size)));
+              me.offs[i] = res.len; me.parts.delete(i);
+              wait = 1000; okMsg(); draw();
+            }
+          } catch (e) {
+            me.parts.delete(i);
+            if (!failed) { failed = e; for (const x of me.xhrs) x.abort(); }
+            return;
+          }
         }
-      }
+      };
+      await Promise.all(Array.from({ length: Math.min(WORKERS, files.length) }, worker));
+      if (me.cancelled) return;
+      if (failed) throw failed;
       me.done = true; keepAwake(false); finish(); return;
     } catch (e) {
       if (me.cancelled) return;
-      me.part = 0; me.samples = [];
+      me.parts.clear(); me.samples = [];
       $('send-warn').className = 'warn err';
       $('send-warn').textContent = e?.disk ? `PC에 저장하지 못했어요: ${e.disk}` : 'PC와 연결이 끊겼어요. 다시 연결되면 멈춘 곳부터 이어서 보내요.';
-      draw();
+      draw(true);
       await Promise.race([sleep(wait), new Promise((r) => (me.kick = r))]);
       wait = Math.min(wait * 2, 8000);
     }
@@ -268,26 +306,31 @@ async function send(files) {
 function okMsg() { if ($('send-warn').classList.contains('err')) { $('send-warn').className = 'warn'; $('send-warn').textContent = '다시 연결됐어요. 이어서 보내는 중이에요.'; } }
 function put(me, i, off, blob) {
   return new Promise((resolve, reject) => {
-    const x = new XMLHttpRequest(); me.xhr = x;
+    const x = new XMLHttpRequest(); me.xhrs.add(x);
+    const done = () => me.xhrs.delete(x);
     x.open('PUT', `/api/up/${me.id}/${i}?off=${off}`);
     x.setRequestHeader('x-sid', token || '');
-    x.upload.onprogress = (e) => { me.part = e.loaded; draw(); };
+    x.upload.onprogress = (e) => { me.parts.set(i, e.loaded); draw(); };
     x.onload = () => {
+      done();
       let j = {}; try { j = JSON.parse(x.responseText); } catch {}
       if (x.status === 200 || x.status === 409) { if (typeof j.len === 'number') resolve(j); else reject(new Error('len')); }
       else if (x.status === 507) reject({ disk: j.error || '공간 부족' });
       else reject(new Error(String(x.status)));
     };
-    x.onerror = x.ontimeout = () => reject(new Error('net'));
-    x.onabort = () => reject(new Error('abort'));
+    x.onerror = x.ontimeout = () => { done(); reject(new Error('net')); };
+    x.onabort = () => { done(); reject(new Error('abort')); };
     x.send(blob);
   });
 }
 let lastDraw = 0;
-function draw() {
+function draw(force) {
   const j = job; if (!j) return;
-  const now = Date.now(); if (now - lastDraw < 120 && j.part) return; lastDraw = now;
-  const done = Math.min(j.total, j.offs.reduce((a, b) => a + b, 0) + j.part);
+  const now = Date.now(); if (!force && now - lastDraw < 150) return; lastDraw = now;
+  let part = 0; for (const v of j.parts.values()) part += v;
+  let sent = 0, doneCount = 0;
+  for (let i = 0; i < j.files.length; i++) { sent += j.offs[i]; if (j.offs[i] >= j.files[i].size) doneCount++; }
+  const done = Math.min(j.total, sent + part);
   j.samples.push([now, done]); while (j.samples.length > 2 && now - j.samples[0][0] > 4000) j.samples.shift();
   const [t0, d0] = j.samples[0];
   const sp = now > t0 + 500 && !$('send-warn').classList.contains('err') ? (done - d0) / ((now - t0) / 1000) : 0;
@@ -297,17 +340,16 @@ function draw() {
   $('speed').textContent = sp > 0 ? (sp / 1e6).toFixed(1) + ' MB/s' : '';
   const left = sp > 0 ? (j.total - done) / sp : 0;
   $('left').textContent = left > 0 ? (left >= 60 ? `약 ${Math.floor(left / 60)}분 ${Math.round(left % 60)}초 남음` : `약 ${Math.ceil(left)}초 남음`) : '';
-  // 파일 목록: 끝난 것 몇 개 + 지금 것 + 남은 것
   const rows = [];
-  const doneCount = j.offs.filter((o, i) => o >= j.files[i].size).length;
-  if (doneCount) rows.push(`<div class="file"><span class="tag">완료</span><span class="fname">${doneCount}개 보냄</span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#6FA327" stroke-width="3"><path d="M5 12l5 5 9-10"/></svg></div>`);
-  const c = j.files[j.cur];
-  if (c && j.offs[j.cur] < c.size) {
-    const p = Math.floor((j.offs[j.cur] + j.part) / c.size * 100);
+  if (doneCount) rows.push(`<div class="file"><span class="tag">완료</span><span class="fname">${doneCount.toLocaleString('ko-KR')}개 보냄</span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#6FA327" stroke-width="3"><path d="M5 12l5 5 9-10"/></svg></div>`);
+  const active = [...j.parts.keys()].filter((i) => j.offs[i] < j.files[i].size).sort((a, b) => a - b);
+  for (const i of active) {
+    const c = j.files[i];
+    const p = Math.floor((j.offs[i] + (j.parts.get(i) || 0)) / c.size * 100);
     rows.push(`<div class="file"><span class="tag">${esc(ext(c.name))}</span><span class="fname">${esc(c.name)}<div class="prog thin"><div style="width:${p}%"></div></div></span><span class="fsize">${p}%</span></div>`);
   }
-  const rest = j.files.length - doneCount - (c && j.offs[j.cur] < c.size ? 1 : 0);
-  if (rest > 0) rows.push(`<div class="file"><span class="tag">대기</span><span class="fname" style="color:var(--muted)">${rest}개 기다리는 중</span></div>`);
+  const rest = j.files.length - doneCount - active.length;
+  if (rest > 0) rows.push(`<div class="file"><span class="tag">대기</span><span class="fname" style="color:var(--muted)">${rest.toLocaleString('ko-KR')}개 기다리는 중</span></div>`);
   $('send-files').innerHTML = rows.join('');
 }
 function finish() {
@@ -316,7 +358,7 @@ function finish() {
   $('done-sub').innerHTML = `${bytes(j.total)} · ${secs >= 60 ? Math.floor(secs / 60) + '분 ' : ''}${secs % 60}초<br>${esc(pcName || 'PC')}의 ${esc(j.dest || '')}에 저장됐어요`;
   show('done');
 }
-$('cancel').onclick = () => { if (!job) return; job.cancelled = true; job.xhr?.abort(); keepAwake(false); job = null; show('home'); };
+$('cancel').onclick = () => { if (!job) return; job.cancelled = true; for (const x of job.xhrs) x.abort(); keepAwake(false); job = null; show('home'); };
 $('again').onclick = () => show('home');
 
 // ── 시작 ──
