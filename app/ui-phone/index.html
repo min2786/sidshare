@@ -38,6 +38,11 @@ h1 { margin: 0; font-size: 21px; letter-spacing: -0.4px; }
 .fname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fsize { font-size: 12px; color: var(--muted); flex: none; }
 .dl { flex: none; height: 32px; padding: 0 12px; border: 1px solid #D9DCD3; border-radius: 9px; background: #fff; font-size: 13px; font-weight: 600; text-decoration: none; color: var(--ink); display: flex; align-items: center; }
+.tip { margin-top: 12px; padding: 11px 13px; border-radius: 12px; background: #F5FAEA; border: 1px solid #DCE9B4; font-size: 12.5px; line-height: 1.6; color: var(--ink2); }
+.tip b { color: var(--ink); }
+.tip ol { margin: 6px 0; padding-left: 18px; }
+.more { display: flex; gap: 8px; }
+.more .btn { height: 42px; font-size: 13.5px; }
 .empty { font-size: 13px; color: var(--muted); padding: 6px 0 2px; }
 .pct { display: flex; align-items: baseline; gap: 4px; }
 .pct b { font-size: 40px; font-weight: 700; letter-spacing: -1px; font-variant-numeric: tabular-nums; }
@@ -93,7 +98,15 @@ input[type=file] { display: none; }
       <button class="btn dark" id="pick-media">사진 · 영상 고르기</button>
       <button class="btn" id="pick-files">파일에서 고르기</button>
     </div>
-    <div class="note">아이폰은 사진 앱에서 고르면 JPG로 바뀌어 갈 수 있어요. 원본(HEIC 등)이 꼭 필요하면 "파일에서 고르기"를 쓰세요.</div>
+    <div class="tip" id="ios-tip" hidden>
+      <b>사진·영상을 많이 보낼 때</b>
+      <div>아이폰은 고른 사진·영상을 변환하느라 체크(✓)를 누른 뒤 한참 멈춘 것처럼 보일 수 있어요.</div>
+      <ol>
+        <li>고르기 화면 아래 <b>…</b> 또는 <b>옵션</b>을 누르세요</li>
+        <li><b>형식</b>을 <b>자동 → 현재</b>로 바꾸세요 (변환 없이 원본 그대로, 훨씬 빨라요)</li>
+      </ol>
+      <div>그래도 느리면 20~30개씩 나눠 고르세요. 보내는 중에도 더 고를 수 있어요.</div>
+    </div>
     <input type="file" id="in-media" multiple accept="image/*,video/*">
     <input type="file" id="in-files" multiple>
   </div>
@@ -123,6 +136,7 @@ input[type=file] { display: none; }
     <div class="row2"><span id="amount"></span><span id="speed"></span></div>
   </div>
   <div class="card" style="padding:6px 16px"><div class="files" id="send-files" style="margin:0"></div></div>
+  <div class="more"><button class="btn plain" id="more-media">+ 사진·영상 더 고르기</button><button class="btn plain" id="more-files">+ 파일</button></div>
   <div class="warn" id="send-warn">화면을 끄거나 다른 앱으로 가면 잠깐 멈춰요. 돌아오면 멈춘 곳부터 이어서 보내요.</div>
   <div style="flex:1"></div>
   <button class="btn plain" id="cancel">보내기 취소</button>
@@ -230,15 +244,33 @@ let picking = false;
 function startPick(id) { picking = true; $(id).click(); }
 function afterPicker() {
   if (!picking) return;
-  setTimeout(() => { if (picking && !$('v-home').hidden) show('prep'); }, 400);
+  setTimeout(() => {
+    if (!picking) return;
+    if (!$('v-home').hidden) show('prep');
+    else if (!$('v-send').hidden) $('send-sub').textContent = '더 고른 파일을 준비하는 중…';
+  }, 400);
 }
 window.addEventListener('focus', afterPicker);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') afterPicker(); });
 $('pick-media').onclick = () => startPick('in-media');
 $('pick-files').onclick = () => startPick('in-files');
+$('more-media').onclick = () => startPick('in-media');
+$('more-files').onclick = () => startPick('in-files');
+// 보내는 중에 더 고른 묶음들 (지금 묶음이 끝나면 이어서 보낸다)
+let batches = [];
+let session = { files: 0, bytes: 0, started: Date.now() };
+function subText() {
+  if (!job) return;
+  const waiting = batches.reduce((a, b) => a + b.length, 0);
+  $('send-sub').textContent = `${job.files.length.toLocaleString('ko-KR')}개 · ${bytes(job.total)}` + (waiting ? ` · 다음 ${waiting.toLocaleString('ko-KR')}개 대기` : '');
+}
 $('prep-cancel').onclick = () => { picking = false; show('home'); };
 for (const id of ['in-media', 'in-files']) {
-  $(id).onchange = (e) => { const fs = [...e.target.files]; e.target.value = ''; picking = false; if (fs.length) send(fs); else show('home'); };
+  $(id).onchange = (e) => {
+    const fs = [...e.target.files]; e.target.value = ''; picking = false;
+    if (!fs.length) { if (!$('v-prep').hidden) show('home'); return; }
+    if (job && !job.done && !job.cancelled) { batches.push(fs); subText(); } else { session = { files: 0, bytes: 0, started: Date.now() }; send(fs); }
+  };
   $(id).addEventListener('cancel', () => { picking = false; if (!$('v-prep').hidden) show('home'); });
 }
 
@@ -255,7 +287,8 @@ async function send(files) {
   const total = files.reduce((a, f) => a + f.size, 0);
   job = { files, total, offs: files.map(() => 0), parts: new Map(), xhrs: new Set(), started: Date.now(), samples: [], cancelled: false, done: false };
   $('send-title').textContent = 'PC로 보내는 중';
-  $('send-sub').textContent = `${files.length.toLocaleString('ko-KR')}개 · ${bytes(total)}`;
+  session.files += files.length; session.bytes += total;
+  subText();
   $('send-warn').className = 'warn'; $('send-warn').textContent = '화면을 끄거나 다른 앱으로 가면 잠깐 멈춰요. 돌아오면 멈춘 곳부터 이어서 보내요.';
   show('send'); keepAwake(true); draw(true);
   const me = job;
@@ -291,7 +324,9 @@ async function send(files) {
       await Promise.all(Array.from({ length: Math.min(WORKERS, files.length) }, worker));
       if (me.cancelled) return;
       if (failed) throw failed;
-      me.done = true; keepAwake(false); finish(); return;
+      me.done = true;
+      if (batches.length) { send(batches.shift()); return; }
+      keepAwake(false); finish(); return;
     } catch (e) {
       if (me.cancelled) return;
       me.parts.clear(); me.samples = [];
@@ -353,15 +388,16 @@ function draw(force) {
   $('send-files').innerHTML = rows.join('');
 }
 function finish() {
-  const j = job; const secs = Math.max(1, Math.round((Date.now() - j.started) / 1000));
-  $('done-title').textContent = `${j.files.length}개를 보냈어요`;
-  $('done-sub').innerHTML = `${bytes(j.total)} · ${secs >= 60 ? Math.floor(secs / 60) + '분 ' : ''}${secs % 60}초<br>${esc(pcName || 'PC')}의 ${esc(j.dest || '')}에 저장됐어요`;
+  const j = job; const secs = Math.max(1, Math.round((Date.now() - session.started) / 1000));
+  $('done-title').textContent = `${session.files.toLocaleString('ko-KR')}개를 보냈어요`;
+  $('done-sub').innerHTML = `${bytes(session.bytes)} · ${secs >= 60 ? Math.floor(secs / 60) + '분 ' : ''}${secs % 60}초<br>${esc(pcName || 'PC')}의 ${esc(j.dest || '')}에 저장됐어요`;
   show('done');
 }
-$('cancel').onclick = () => { if (!job) return; job.cancelled = true; for (const x of job.xhrs) x.abort(); keepAwake(false); job = null; show('home'); };
+$('cancel').onclick = () => { batches = []; if (!job) return; job.cancelled = true; for (const x of job.xhrs) x.abort(); keepAwake(false); job = null; show('home'); };
 $('again').onclick = () => show('home');
 
 // ── 시작 ──
+$('ios-tip').hidden = !/iPhone|iPad|iPod/.test(navigator.userAgent) && !(navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 (async () => {
   const m = location.pathname.match(/^\/j\/([A-Za-z0-9-]+)/);
   if (token) {
