@@ -72,6 +72,7 @@ pub fn fix_firewall() -> Result<(), String> {
             "netsh advfirewall firewall delete rule name=\"SID Share\" & \
              netsh advfirewall firewall add rule name=\"SID Share\" dir=in action=allow program=\"{exe}\" enable=yes profile=any & \
              netsh advfirewall firewall add rule name=\"SID Share\" dir=in action=allow protocol=TCP localport=53317 enable=yes profile=any & \
+             netsh advfirewall firewall add rule name=\"SID Share\" dir=in action=allow protocol=TCP localport=53319-53328 enable=yes profile=any & \
              netsh advfirewall firewall add rule name=\"SID Share\" dir=in action=allow protocol=UDP localport=53318 enable=yes profile=any"
         );
         let ps = format!("Start-Process -FilePath cmd.exe -ArgumentList '/c {}' -Verb RunAs -WindowStyle Hidden -Wait", cmd.replace('\'', "''"));

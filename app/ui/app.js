@@ -150,7 +150,7 @@ function render() {
   // 트레이 메뉴 "업데이트 확인" 등에서 화면 열기 요청
   if (state.open_view) {
     const ov = state.open_view;
-    setTimeout(() => { go('about'); if (ov === 'about-check') checkNow(); }, 0);
+    setTimeout(() => { if (ov === 'phone') { openPhone(); return; } go('about'); if (ov === 'about-check') checkNow(); }, 0);
   }
   if (view === 'about') renderAbout();
 
@@ -166,6 +166,7 @@ function render() {
   renderUpdate();
   renderHub(chosen);
   if (view === 'speed') renderSpeed();
+  renderPhone();
 }
 
 function renderHub(chosen) {
@@ -409,7 +410,7 @@ async function refresh() {
 // 전송·측정·업데이트 중이면 자주, 한가하면 드물게, 창이 숨겨지면 더 드물게 확인
 function busy() {
   if (!state) return true;
-  return state.requests.length > 0
+  return state.requests.length > 0 || phoneOpen
     || state.jobs.some((j) => ['running', 'connecting', 'retrying', 'asking'].includes(j.state))
     || ['ping', 'up1', 'upn', 'down', 'disk'].includes(state.speed.stage)
     || ['downloading', 'installing', 'restarting'].includes(state.update.stage);
@@ -611,6 +612,7 @@ function hideDrag() {
 }
 T.webview.getCurrentWebview().onDragDropEvent(async (ev) => {
   const p = ev.payload;
+  if (phoneOpen && p.type !== 'drop') { document.querySelector('.ph-drop')?.classList.toggle('over', p.type !== 'leave'); return; }
   if (p.type === 'enter') {
     dragInfo = { count: p.paths?.length || 0 };
     $('drag-count').textContent = dragInfo.count || '';
@@ -627,6 +629,11 @@ T.webview.getCurrentWebview().onDragDropEvent(async (ev) => {
     showDrag(p.position);
   } else if (p.type === 'leave') {
     hideDrag();
+  } else if (p.type === 'drop' && phoneOpen) {
+    document.querySelector('.ph-drop')?.classList.remove('over');
+    hideDrag();
+    await invoke('phone_add_shared', { paths: p.paths || [] });
+    toast('휴대폰에서 받을 수 있게 올렸어요'); refresh();
   } else if (p.type === 'drop') {
     const over = peerAt(p.position);
     hideDrag();
@@ -1048,5 +1055,78 @@ $('sp-start').onclick = async () => {
   catch (e) { toast(String(e)); }
   refresh();
 };
+
+// ───────── 휴대폰과 주고받기 ─────────
+let phoneOpen = false;
+let phoneKey = '';
+const PH_IC = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="7" y="2.5" width="10" height="19" rx="2.2"/><path d="M11 18.5h2"/></svg>';
+async function openPhone() {
+  phoneOpen = true;
+  $('phone').hidden = false;
+  try { await invoke('phone_open'); $('ph-error').hidden = true; }
+  catch (e) { $('ph-error').hidden = false; $('ph-error').textContent = String(e) + ' · 네트워크 진단에서 방화벽을 확인하세요.'; }
+  phoneKey = ''; await refresh(); renderPhone();
+}
+function closePhone() { phoneOpen = false; $('phone').hidden = true; document.querySelector('.ph-drop')?.classList.remove('over'); }
+$('tool-phone').onclick = openPhone;
+$('ph-close').onclick = closePhone;
+$('phone').addEventListener('click', (e) => { if (e.target.id === 'phone') closePhone(); });
+$('ph-newcode').onclick = async () => { await invoke('phone_new_code'); refresh(); };
+$('ph-add').onclick = async () => { const r = await pick(false); if (r) { await invoke('phone_add_shared', { paths: [].concat(r) }); refresh(); } };
+$('ph-dir-change').onclick = async () => {
+  const d = await invoke('plugin:dialog|open', { options: { directory: true, multiple: false, title: '휴대폰에서 받은 파일 저장 위치' } });
+  if (d) { await invoke('phone_set_dir', { path: d }); refresh(); }
+};
+$('ph-ask').onchange = async (e) => { await invoke('phone_set_ask', { on: e.target.checked }); refresh(); };
+$('ph-devices').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-ph]'); if (!b) return;
+  if (b.dataset.ph === 'allow' || b.dataset.ph === 'deny') await invoke('phone_decide', { id: b.dataset.id, allow: b.dataset.ph === 'allow' });
+  if (b.dataset.ph === 'cut') await invoke('phone_disconnect', { id: b.dataset.id });
+  refresh();
+});
+$('ph-shared').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-unshare]'); if (!b) return;
+  await invoke('phone_remove_shared', { index: Number(b.dataset.unshare) }); refresh();
+});
+function phoneTick() {
+  if (!phoneOpen || !state?.phone) return;
+  const left = Math.max(0, state.phone.code_until - Math.floor(Date.now() / 1000));
+  $('ph-left').textContent = left ? `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} 남음` : '코드 끝남';
+}
+setInterval(phoneTick, 1000);
+function renderPhone() {
+  const ph = state?.phone; if (!ph) return;
+  const live = ph.devices.filter((d) => d.active);
+  $('tool-phone').classList.toggle('live', live.length > 0);
+  $('tool-phone-sub').textContent = ph.pending.length ? '연결 요청이 왔어요' : live.length ? `${live.length}대 연결됨` : 'QR로 연결 · 앱 설치 없음';
+  if (!phoneOpen) return;
+  phoneTick();
+  const key = JSON.stringify([ph.qr.length, ph.url, ph.pending, ph.devices, ph.shared, ph.dir, ph.ask, state.jobs.filter((j) => ph.devices.some((d) => d.job === j.id)).map((j) => [j.done, j.state, j.speed])]);
+  if (key === phoneKey) return; phoneKey = key;
+  $('ph-qr').innerHTML = ph.qr;
+  const host = ph.url.replace(/^http:\/\//, '').replace(/\/j\/.*$/, '');
+  $('ph-addr').textContent = host;
+  $('ph-code').textContent = ph.code;
+  $('ph-dir').textContent = ph.dir;
+  $('ph-ask').checked = ph.ask;
+  const at = ph.pending.length ? 1 : live.length ? 2 : 0;
+  $('ph-steps').innerHTML = [['QR 찍기', '카메라 앱으로 찍으면 바로 열려요'], ['PC에서 허용', '처음 한 번만 물어봐요'], ['보내고 받기', '휴대폰 화면에서 파일 고르기']]
+    .map(([t, d], i) => `<div class="ph-step ${i === at ? 'on' : i < at ? 'past' : ''}"><div class="ph-step-t"><span class="ph-step-n num">${i + 1}</span>${t}</div><div class="ph-step-d">${d}</div></div>`).join('');
+  let h = ph.pending.map((p) => `
+    <div class="ph-ask">${PH_IC}<div class="grow"><b class="sm">${esc(p.name)}이(가) 연결하려고 해요</b><div class="muted xs">${esc(p.ip)} · 처음 보는 휴대폰</div></div>
+      <button class="btn sm" data-ph="deny" data-id="${p.id}">거절</button><button class="btn dark sm" data-ph="allow" data-id="${p.id}">허용</button></div>`).join('');
+  h += ph.devices.map((d) => {
+    const j = d.job && state.jobs.find((x) => x.id === d.job);
+    const pct = j && j.total ? Math.min(100, j.done / j.total * 100) : 0;
+    const detail = j ? `${esc(j.title)} · ${bytes(j.done)} / ${bytes(j.total)}${j.speed > 0 ? ' · ' + mbps(j.speed) : ''}` : `${esc(d.ip)} · ${d.active ? '연결됨' : '화면이 꺼져 있어요'}`;
+    return `<div class="ph-dev"><span class="ph-dev-ic">${PH_IC}</span><div class="grow"><div style="display:flex;align-items:center;gap:6px"><b class="sm">${esc(d.name)}</b><span class="ph-pill ${j || d.active ? '' : 'idle'}">${j ? '받는 중' : d.active ? '연결됨' : '쉬는 중'}</span></div>
+      <div class="muted xs" style="margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${detail}</div>${j ? `<div class="bar"><div style="width:${pct}%"></div></div>` : ''}</div>
+      <button class="btn sm" data-ph="cut" data-id="${esc(d.id)}">연결 끊기</button></div>`;
+  }).join('');
+  if (!h) h = '<div class="ph-wait"><span class="ph-dots"><span></span><span></span><span></span></span>휴대폰이 연결되기를 기다리는 중</div>';
+  $('ph-devices').innerHTML = h;
+  const EXT = (n) => { const i = n.lastIndexOf('.'); return i > 0 ? n.slice(i + 1, i + 5).toUpperCase() : 'FILE'; };
+  $('ph-shared').innerHTML = ph.shared.map((f, i) => `<div class="ph-file"><span class="tag">${esc(EXT(f.name))}</span><span class="grow">${esc(f.name)}</span><span class="muted xs num">${bytes(f.size)}</span><button class="icon-btn" style="width:26px;height:26px" data-unshare="${i}" aria-label="빼기" title="빼기">${IC_X}</button></div>`).join('');
+}
 
 loop();

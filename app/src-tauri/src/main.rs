@@ -4,6 +4,7 @@
 
 mod logs;
 mod net;
+mod phone;
 mod shellmenu;
 
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,15 @@ struct Config {
     /// 컴퓨터를 켤 때 자동 실행 (기본: 켬)
     #[serde(default = "yes")]
     autostart: bool,
+    /// 휴대폰에서 받은 파일 저장 위치 (없으면 다운로드\SID Share 휴대폰)
+    #[serde(default)]
+    phone_dir: Option<String>,
+    /// 처음 보는 휴대폰은 허용 묻기
+    #[serde(default = "yes")]
+    phone_ask: bool,
+    /// 한 번 허용한 휴대폰 (브라우저 저장소의 기기 ID)
+    #[serde(default)]
+    phone_trusted: Vec<String>,
 }
 
 fn yes() -> bool {
@@ -70,6 +80,9 @@ impl Default for Config {
             last_checked: None,
             version_since: None,
             autostart: true,
+            phone_dir: None,
+            phone_ask: true,
+            phone_trusted: Vec::new(),
         }
     }
 }
@@ -248,6 +261,7 @@ struct Snapshot {
     open_view: Option<String>,
     speed: SpeedView,
     speed_history: Vec<SpeedRecord>,
+    phone: phone::PhoneView,
 }
 
 #[derive(Serialize)]
@@ -304,6 +318,7 @@ struct AppState {
     dir: PathBuf,
     peers: discovery::PeerTable,
     log: logs::Logger,
+    phone: Arc<phone::Hub>,
 }
 
 impl AppState {
@@ -674,6 +689,7 @@ fn get_state(st: State<Arc<AppState>>) -> Snapshot {
         }
         (c.link.clone(), c.free.clone())
     };
+    let ip_for_phone = ip.clone();
     Snapshot {
         me: MeView { link, name: g.cfg.name.clone(), ip, port: DEFAULT_PORT, version: env!("CARGO_PKG_VERSION").into(), os: sidshare_core::this_os() },
         peers,
@@ -693,6 +709,7 @@ fn get_state(st: State<Arc<AppState>>) -> Snapshot {
         open_view: g.open_view.take(),
         speed: g.speed.clone(),
         speed_history: g.speed_history.iter().rev().take(20).cloned().collect(),
+        phone: st.phone.view(&ip_for_phone),
     }
 }
 
@@ -1044,6 +1061,7 @@ fn open_releases(app: AppHandle) {
 fn set_name(app: AppHandle, name: String) {
     let st = app_state(&app);
     let cfg = st.edit_cfg(|c| c.name = name.trim().chars().take(40).collect());
+    st.phone.set_name(cfg.name.clone());
     st.log.info("I-APP-003", format!("PC 이름 변경 · {}", cfg.name));
 }
 
@@ -1390,6 +1408,138 @@ fn handle_incoming(app: AppHandle, mut rx: mpsc::UnboundedReceiver<receive::Inco
     });
 }
 
+// ───────────────────────── 휴대폰과 주고받기 ─────────────────────────
+
+fn default_phone_dir(app: &AppHandle) -> PathBuf {
+    app.path().download_dir().unwrap_or_else(|_| std::env::temp_dir()).join("SID Share 휴대폰")
+}
+
+/// 휴대폰 웹 서버에서 오는 일을 화면의 작업 목록·알림으로
+fn handle_phone(app: AppHandle, mut rx: mpsc::UnboundedReceiver<phone::Event>) {
+    tauri::async_runtime::spawn(async move {
+        let st = app_state(&app);
+        let mut last: HashMap<String, (u64, Instant)> = HashMap::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                phone::Event::Ask { name } => {
+                    st.log.info("I-PHONE-001", format!("휴대폰 연결 요청 · {name}"));
+                    st.inner.lock().unwrap().open_view = Some("phone".into());
+                    notify(&app, "휴대폰 연결 요청", &format!("{name}이(가) 연결하려고 해요. SID Share에서 허용하세요."));
+                    show_main(&app);
+                }
+                phone::Event::Progress { id, peer, title, files, total, done, dest } => {
+                    let now = Instant::now();
+                    let inst = match last.get(&id) {
+                        Some((d, t)) if done > *d && now.duration_since(*t).as_secs_f64() > 0.2 => Some((done - d) as f64 / now.duration_since(*t).as_secs_f64()),
+                        _ => None,
+                    };
+                    if inst.is_some() || !last.contains_key(&id) {
+                        last.insert(id.clone(), (done, now));
+                    }
+                    let mut g = st.inner.lock().unwrap();
+                    match g.jobs.iter_mut().find(|j| j.id == id) {
+                        Some(j) => {
+                            j.done = done;
+                            if j.state != "done" {
+                                j.state = "running";
+                                j.message.clear();
+                            }
+                            if let Some(i) = inst {
+                                j.speed = ema(j.speed, i);
+                            }
+                        }
+                        None => {
+                            drop(g);
+                            st.log.info("I-PHONE-002", format!("{peer}에서 받기 시작 · {title} · {files}개 · {}", fmt_bytes(total)));
+                            g = st.inner.lock().unwrap();
+                            g.jobs.push(JobView {
+                                id, kind: "recv", peer, title, files, total, done, speed: 0.0, state: "running", message: String::new(),
+                                dest: Some(dest), warn: None, group: None, notified_problem: false,
+                            });
+                        }
+                    }
+                }
+                phone::Event::Done { id, peer, files, total, dest } => {
+                    last.remove(&id);
+                    st.with_job(&id, |j| {
+                        j.state = "done";
+                        j.done = total;
+                        j.speed = 0.0;
+                        j.message = format!("{dest}에 저장");
+                    });
+                    st.log.info("I-PHONE-003", format!("{peer}에서 받기 완료 · {files}개 · {} · {dest}", fmt_bytes(total)));
+                    notify(&app, "휴대폰에서 받기 완료", &format!("{peer} · {files}개 파일 · {}", fmt_bytes(total)));
+                }
+                phone::Event::Stalled { id } => {
+                    st.with_job(&id, |j| {
+                        if j.state == "running" {
+                            j.state = "interrupted";
+                            j.speed = 0.0;
+                            j.message = "휴대폰 연결이 멈췄어요 · 휴대폰에서 SID Share 화면을 다시 열면 이어서 받아요".into();
+                        }
+                    });
+                }
+                phone::Event::Trusted(list) => {
+                    st.edit_cfg(|c| c.phone_trusted = list);
+                }
+            }
+        }
+    });
+}
+
+#[tauri::command]
+async fn phone_open(app: AppHandle) -> Result<(), String> {
+    let st = app_state(&app);
+    let r = st.phone.open().await;
+    match &r {
+        Ok(port) => st.log.info("I-PHONE-000", format!("휴대폰 연결 열기 · 포트 {port}")),
+        Err(e) => st.log.err("E-PHONE-001", "휴대폰 연결 서버를 열지 못함", e.clone()),
+    }
+    r.map(|_| ())
+}
+
+#[tauri::command]
+fn phone_new_code(app: AppHandle) {
+    app_state(&app).phone.new_code();
+}
+
+#[tauri::command]
+fn phone_decide(app: AppHandle, id: String, allow: bool) {
+    let st = app_state(&app);
+    st.phone.decide(&id, allow);
+    st.log.info("I-PHONE-004", if allow { "휴대폰 연결 허용" } else { "휴대폰 연결 거절" }.to_string());
+}
+
+#[tauri::command]
+fn phone_disconnect(app: AppHandle, id: String) {
+    app_state(&app).phone.disconnect(&id);
+}
+
+#[tauri::command]
+fn phone_add_shared(app: AppHandle, paths: Vec<String>) {
+    app_state(&app).phone.add_shared(paths.into_iter().map(PathBuf::from).collect());
+}
+
+#[tauri::command]
+fn phone_remove_shared(app: AppHandle, index: usize) {
+    app_state(&app).phone.remove_shared(index);
+}
+
+#[tauri::command]
+fn phone_set_dir(app: AppHandle, path: Option<String>) {
+    let st = app_state(&app);
+    let root = path.clone().map(PathBuf::from).unwrap_or_else(|| default_phone_dir(&app));
+    st.phone.set_root(root);
+    st.edit_cfg(|c| c.phone_dir = path);
+}
+
+#[tauri::command]
+fn phone_set_ask(app: AppHandle, on: bool) {
+    let st = app_state(&app);
+    st.phone.set_ask(on);
+    st.edit_cfg(|c| c.phone_ask = on);
+}
+
 fn request_view(st: &AppState, offer: &Offer, from: SocketAddr) -> RequestView {
     let (mut groups, _, _) = summarize(&offer_files(offer));
     groups.truncate(30);
@@ -1479,7 +1629,10 @@ fn main() {
                 }
             };
 
+            let phone_root = cfg.phone_dir.clone().map(PathBuf::from).unwrap_or_else(|| default_phone_dir(&handle));
+            let (phone_hub, phone_rx) = phone::Hub::new(cfg.name.clone(), phone_root, cfg.phone_ask, cfg.phone_trusted.clone());
             let state = Arc::new(AppState {
+                phone: phone_hub,
                 cache: Mutex::new(SlowCache::default()),
                 inner: Mutex::new(Inner {
                     cfg: cfg.clone(),
@@ -1502,6 +1655,7 @@ fn main() {
             });
             state.save_cfg(&cfg);
             app.manage(state.clone());
+            handle_phone(handle.clone(), phone_rx);
             let start_args: Vec<String> = std::env::args().collect();
             if let Err(e) = apply_autostart(&handle, cfg.autostart) {
                 state.log.warn("W-APP-004", format!("자동 실행 설정 실패 · {e}"), "");
@@ -1715,7 +1869,7 @@ fn main() {
             get_state, send_paths, send_paths_multi, path_summary, pause_job, resume_job, remove_job, respond, reveal, set_name, add_manual_peer, remove_manual_peer, free_space,
             get_logs, open_log_dir, export_logs, send_logs,
             net_check, fix_firewall, set_iface, probe, restart_app,
-            set_autostart, check_update, install_update, open_releases, speed_test, set_update_mode, open_installer, open_all_releases
+            set_autostart, check_update, install_update, phone_open, phone_new_code, phone_decide, phone_disconnect, phone_add_shared, phone_remove_shared, phone_set_dir, phone_set_ask, open_releases, speed_test, set_update_mode, open_installer, open_all_releases
         ])
         .run(tauri::generate_context!())
         .expect("SID Share 실행 실패");

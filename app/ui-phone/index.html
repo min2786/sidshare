@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#FFFFFF">
+<title>SID Share</title>
+<style>
+:root { --ink: #2B2D2F; --ink2: #3A3C3E; --muted: #5F6368; --line: #E3E5DF; --bg: #F6F7F3; --green: #6FA327; --green-ink: #3F6610; --grad: linear-gradient(90deg, #8CC63F, #F4D312); }
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--ink); font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", "Malgun Gothic", sans-serif; -webkit-text-size-adjust: 100%; }
+body { min-height: 100dvh; display: flex; flex-direction: column; }
+button { font: inherit; color: inherit; cursor: pointer; }
+.bar { height: 4px; background: var(--grad); }
+.top { display: flex; align-items: center; gap: 6px; padding: 12px 16px 0; }
+.top img { height: 18px; width: auto; display: block; }
+.top .app { font-weight: 600; font-size: 13px; color: var(--muted); }
+.pc { margin-left: auto; display: flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--green-ink); background: #EAF5D6; padding: 4px 10px; border-radius: 999px; font-weight: 600; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pc::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--green); flex: none; }
+main { flex: 1; padding: 16px; display: flex; flex-direction: column; gap: 12px; max-width: 520px; width: 100%; margin: 0 auto; }
+h1 { margin: 0; font-size: 21px; letter-spacing: -0.4px; }
+.sub { font-size: 13px; color: var(--muted); margin-top: 4px; line-height: 1.5; }
+.card { background: #fff; border: 1px solid var(--line); border-radius: 16px; padding: 16px; }
+.card-h { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; }
+.card-h .cnt { margin-left: auto; font-size: 12px; color: var(--muted); font-weight: 500; }
+.btn { width: 100%; height: 50px; border-radius: 13px; border: 1px solid #D9DCD3; background: #fff; font-size: 15px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 8px; }
+.btn.dark { background: var(--ink); color: #fff; border: 0; }
+.btn.dark::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: linear-gradient(135deg, #8CC63F, #F4D312); }
+.btn.plain::before { display: none; }
+.btn:disabled { opacity: .5; }
+.stack { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.note { font-size: 12px; color: var(--muted); line-height: 1.55; margin-top: 10px; }
+.foot { text-align: center; font-size: 12px; color: var(--muted); padding: 8px 16px calc(18px + env(safe-area-inset-bottom)); }
+.files { display: flex; flex-direction: column; gap: 2px; margin-top: 8px; }
+.file { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid #EEF0EA; font-size: 14px; }
+.file:last-child { border-bottom: 0; }
+.tag { font-size: 10.5px; font-weight: 700; padding: 2px 6px; border-radius: 5px; background: #F1F3EE; color: var(--ink2); flex: none; min-width: 38px; text-align: center; }
+.fname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fsize { font-size: 12px; color: var(--muted); flex: none; }
+.dl { flex: none; height: 32px; padding: 0 12px; border: 1px solid #D9DCD3; border-radius: 9px; background: #fff; font-size: 13px; font-weight: 600; text-decoration: none; color: var(--ink); display: flex; align-items: center; }
+.empty { font-size: 13px; color: var(--muted); padding: 6px 0 2px; }
+.pct { display: flex; align-items: baseline; gap: 4px; }
+.pct b { font-size: 40px; font-weight: 700; letter-spacing: -1px; font-variant-numeric: tabular-nums; }
+.pct span { font-size: 18px; font-weight: 700; }
+.pct em { margin-left: auto; font-style: normal; font-size: 13px; color: var(--muted); }
+.prog { height: 9px; border-radius: 5px; background: var(--line); overflow: hidden; margin-top: 10px; }
+.prog > div { height: 100%; width: 0; background: var(--grad); transition: width .3s; }
+.prog.thin { height: 4px; margin-top: 5px; }
+.prog.thin > div { background: #8CC63F; }
+.row2 { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--muted); margin-top: 8px; font-variant-numeric: tabular-nums; }
+.warn { border-radius: 12px; background: #FDF6E3; border: 1px solid #F3DFA6; padding: 11px 13px; font-size: 12.5px; color: #6B4E08; line-height: 1.55; }
+.warn.err { background: #FFF2F0; border-color: #F2BDB8; color: #8A1C12; }
+.ok { width: 58px; height: 58px; border-radius: 50%; background: linear-gradient(135deg, #8CC63F, #F4D312); display: flex; align-items: center; justify-content: center; margin: 0 auto; }
+.center { text-align: center; }
+.code { width: 100%; height: 54px; border: 1px solid #D9DCD3; border-radius: 13px; font-size: 22px; text-align: center; letter-spacing: 4px; font-weight: 700; text-transform: uppercase; font-family: inherit; }
+.dots { display: flex; gap: 6px; justify-content: center; margin: 6px 0 4px; }
+.dots span { width: 8px; height: 8px; border-radius: 50%; background: #8CC63F; animation: b 1.2s infinite; }
+.dots span:nth-child(2) { background: #C5E08F; animation-delay: .2s; }
+.dots span:nth-child(3) { background: #F4D312; animation-delay: .4s; }
+@keyframes b { 0%, 80%, 100% { opacity: .3; } 40% { opacity: 1; } }
+[hidden] { display: none !important; }
+input[type=file] { display: none; }
+</style>
+</head>
+<body>
+<div class="bar"></div>
+<div class="top"><img src="/logo.png" alt="sid"><span class="app">Share</span><span class="pc" id="pc" hidden></span></div>
+
+<!-- 코드 입력 -->
+<main id="v-code" hidden>
+  <div><h1>PC와 연결하기</h1><div class="sub" id="code-sub">PC의 SID Share에서 "휴대폰과 주고받기"를 열고 QR을 찍거나, 화면에 보이는 코드를 넣으세요.</div></div>
+  <div class="card">
+    <input class="code" id="code" maxlength="9" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false">
+    <div class="stack"><button class="btn dark" id="code-go">연결</button></div>
+  </div>
+</main>
+
+<!-- 허용 기다리기 -->
+<main id="v-wait" hidden>
+  <div class="card center" style="padding:28px 16px">
+    <div class="dots"><span></span><span></span><span></span></div>
+    <h1 style="font-size:19px;margin-top:10px">PC에서 허용을 기다리는 중</h1>
+    <div class="sub">PC의 SID Share 화면에서 "허용"을 누르세요.<br>처음 한 번만 물어봐요.</div>
+  </div>
+</main>
+
+<!-- 첫 화면 -->
+<main id="v-home" hidden>
+  <div><h1>PC와 연결됐어요</h1><div class="sub">같은 와이파이 · 앱 설치 없이 바로 주고받아요</div></div>
+  <div class="card">
+    <div class="card-h"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 20V8M7 13l5-5 5 5"/><path d="M5 4h14"/></svg>PC로 보내기</div>
+    <div class="stack">
+      <button class="btn dark" id="pick-media">사진 · 영상 고르기</button>
+      <button class="btn" id="pick-files">파일에서 고르기</button>
+    </div>
+    <div class="note">아이폰은 사진 앱에서 고르면 JPG로 바뀌어 갈 수 있어요. 원본(HEIC 등)이 꼭 필요하면 "파일에서 고르기"를 쓰세요.</div>
+    <input type="file" id="in-media" multiple accept="image/*,video/*">
+    <input type="file" id="in-files" multiple>
+  </div>
+  <div class="card">
+    <div class="card-h"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 4v12M7 11l5 5 5-5"/><path d="M5 20h14"/></svg>PC에서 받기<span class="cnt" id="shared-cnt"></span></div>
+    <div class="files" id="shared"></div>
+  </div>
+  <div class="warn err" id="home-err" hidden></div>
+</main>
+
+<!-- 보내는 중 -->
+<main id="v-send" hidden>
+  <div><h1 id="send-title">PC로 보내는 중</h1><div class="sub" id="send-sub"></div></div>
+  <div class="card">
+    <div class="pct"><b id="pct">0</b><span>%</span><em id="left"></em></div>
+    <div class="prog"><div id="prog"></div></div>
+    <div class="row2"><span id="amount"></span><span id="speed"></span></div>
+  </div>
+  <div class="card" style="padding:6px 16px"><div class="files" id="send-files" style="margin:0"></div></div>
+  <div class="warn" id="send-warn">화면을 끄거나 다른 앱으로 가면 잠깐 멈춰요. 돌아오면 멈춘 곳부터 이어서 보내요.</div>
+  <div style="flex:1"></div>
+  <button class="btn plain" id="cancel">보내기 취소</button>
+</main>
+
+<!-- 완료 -->
+<main id="v-done" hidden>
+  <div class="card center" style="padding:26px 16px">
+    <div class="ok"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg></div>
+    <h1 style="font-size:20px;margin-top:14px" id="done-title"></h1>
+    <div class="sub" id="done-sub"></div>
+    <div class="stack"><button class="btn dark" id="again">더 보내기</button></div>
+  </div>
+</main>
+
+<div class="foot" id="foot">이 화면을 켜 둔 동안 전송돼요</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} },
+};
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const bytes = (b) => b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : b >= 1e6 ? (b / 1e6).toFixed(1) + ' MB' : Math.max(0, Math.round(b / 1e3)) + ' KB';
+const ext = (n) => { const i = n.lastIndexOf('.'); return i > 0 ? n.slice(i + 1, i + 5).toUpperCase() : 'FILE'; };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const CHUNK = 8 * 1024 * 1024;
+
+let device = store.get('sid-dev');
+if (!device) { device = (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2)); store.set('sid-dev', device); }
+let token = store.get('sid-token');
+let pcName = '';
+
+function show(v) {
+  for (const x of ['code', 'wait', 'home', 'send', 'done']) $('v-' + x).hidden = x !== v;
+  $('foot').hidden = v === 'code' || v === 'wait';
+}
+function setPc(n) { pcName = n || pcName; $('pc').textContent = pcName; $('pc').hidden = !pcName; }
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, { ...opts, headers: { 'content-type': 'application/json', 'x-sid': token || '', ...(opts.headers || {}) } });
+  let j = {}; try { j = await r.json(); } catch {}
+  return { status: r.status, ...j };
+}
+
+// ── 연결 ──
+async function join(code) {
+  let r;
+  try { r = await api('/api/join', { method: 'POST', body: JSON.stringify({ code, device }) }); }
+  catch { codeScreen('PC에 연결하지 못했어요. 같은 와이파이인지 확인하세요.'); return; }
+  if (r.status === 403) { codeScreen('코드가 맞지 않거나 시간이 지났어요. PC 화면의 새 QR을 찍거나 코드를 넣으세요.'); return; }
+  if (r.token) { connected(r.token, r.pc); return; }
+  if (r.wait) {
+    show('wait');
+    for (;;) {
+      await sleep(1500);
+      let s; try { s = await api('/api/join/' + r.wait); } catch { continue; }
+      if (s.state === 'ok') { connected(s.token, s.pc); return; }
+      if (s.state === 'no' || s.status === 404) { codeScreen('PC에서 연결을 거절했어요.'); return; }
+    }
+  }
+  codeScreen('연결하지 못했어요. 다시 시도하세요.');
+}
+function codeScreen(msg) {
+  history.replaceState(null, '', '/');
+  if (msg) $('code-sub').textContent = msg;
+  show('code');
+}
+function connected(t, pc) {
+  token = t; store.set('sid-token', t); setPc(pc);
+  history.replaceState(null, '', '/');
+  show('home'); poll();
+}
+$('code-go').onclick = () => { const c = $('code').value.trim(); if (c) join(c); };
+$('code').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('code-go').click(); });
+
+// ── PC 상태 (받을 파일 목록) ──
+let polling = false;
+async function poll() {
+  if (polling) return; polling = true;
+  while (token) {
+    try {
+      const s = await api('/api/state');
+      if (s.status === 401) { token = null; store.set('sid-token', null); codeScreen('PC와 연결이 끊겼어요. PC 화면의 QR을 다시 찍으세요.'); break; }
+      setPc(s.pc); renderShared(s.shared || []); $('home-err').hidden = true;
+    } catch { $('home-err').hidden = false; $('home-err').textContent = 'PC와 연결이 잠깐 끊겼어요. 다시 연결하는 중…'; }
+    await sleep(4000);
+  }
+  polling = false;
+}
+let sharedKey = '';
+function renderShared(list) {
+  const key = JSON.stringify(list); if (key === sharedKey) return; sharedKey = key;
+  $('shared-cnt').textContent = list.length ? list.length + '개' : '';
+  $('shared').innerHTML = list.length ? list.map((f, i) => `
+    <div class="file"><span class="tag">${esc(ext(f.name))}</span><span class="fname">${esc(f.name)}</span><span class="fsize">${bytes(f.size)}</span>
+    <a class="dl" href="/api/dl/${i}?t=${encodeURIComponent(token)}" download="${esc(f.name)}">받기</a></div>`).join('')
+    : '<div class="empty">PC에서 파일을 올리면 여기에 보여요</div>';
+}
+
+// ── 보내기 ──
+$('pick-media').onclick = () => $('in-media').click();
+$('pick-files').onclick = () => $('in-files').click();
+for (const id of ['in-media', 'in-files']) $(id).onchange = (e) => { const fs = [...e.target.files]; e.target.value = ''; if (fs.length) send(fs); };
+
+let job = null;
+let wake = null;
+async function keepAwake(on) {
+  try { if (on && navigator.wakeLock && !wake) { wake = await navigator.wakeLock.request('screen'); wake.addEventListener('release', () => (wake = null)); } if (!on && wake) { await wake.release(); wake = null; } } catch {}
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && job && !job.done) { keepAwake(true); job.kick?.(); } });
+
+async function send(files) {
+  const total = files.reduce((a, f) => a + f.size, 0);
+  job = { files, total, offs: files.map(() => 0), cur: 0, part: 0, started: Date.now(), samples: [], cancelled: false, done: false, xhr: null };
+  $('send-title').textContent = 'PC로 보내는 중';
+  $('send-sub').textContent = `${files.length}개 · ${bytes(total)}`;
+  $('send-warn').className = 'warn'; $('send-warn').textContent = '화면을 끄거나 다른 앱으로 가면 잠깐 멈춰요. 돌아오면 멈춘 곳부터 이어서 보내요.';
+  show('send'); keepAwake(true); draw();
+  const me = job;
+  let wait = 1000;
+  for (;;) {
+    if (me.cancelled) return;
+    try {
+      const r = await api('/api/up', { method: 'POST', body: JSON.stringify({ files: files.map((f) => ({ name: f.name, size: f.size })) }) });
+      if (r.status === 401) { token = null; store.set('sid-token', null); keepAwake(false); codeScreen('PC와 연결이 끊겼어요. PC 화면의 QR을 다시 찍으세요.'); return; }
+      if (!r.id) throw new Error(r.error || 'start');
+      me.id = r.id; me.dest = r.dest; me.offs = r.offsets;
+      for (let i = 0; i < files.length; i++) {
+        me.cur = i;
+        while (me.offs[i] < files[i].size) {
+          if (me.cancelled) return;
+          const off = me.offs[i];
+          const res = await put(me, i, off, files[i].slice(off, Math.min(off + CHUNK, files[i].size)));
+          me.offs[i] = res.len; me.part = 0;
+          wait = 1000; okMsg();
+          draw();
+        }
+      }
+      me.done = true; keepAwake(false); finish(); return;
+    } catch (e) {
+      if (me.cancelled) return;
+      me.part = 0; me.samples = [];
+      $('send-warn').className = 'warn err';
+      $('send-warn').textContent = e?.disk ? `PC에 저장하지 못했어요: ${e.disk}` : 'PC와 연결이 끊겼어요. 다시 연결되면 멈춘 곳부터 이어서 보내요.';
+      draw();
+      await Promise.race([sleep(wait), new Promise((r) => (me.kick = r))]);
+      wait = Math.min(wait * 2, 8000);
+    }
+  }
+}
+function okMsg() { if ($('send-warn').classList.contains('err')) { $('send-warn').className = 'warn'; $('send-warn').textContent = '다시 연결됐어요. 이어서 보내는 중이에요.'; } }
+function put(me, i, off, blob) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest(); me.xhr = x;
+    x.open('PUT', `/api/up/${me.id}/${i}?off=${off}`);
+    x.setRequestHeader('x-sid', token || '');
+    x.upload.onprogress = (e) => { me.part = e.loaded; draw(); };
+    x.onload = () => {
+      let j = {}; try { j = JSON.parse(x.responseText); } catch {}
+      if (x.status === 200 || x.status === 409) { if (typeof j.len === 'number') resolve(j); else reject(new Error('len')); }
+      else if (x.status === 507) reject({ disk: j.error || '공간 부족' });
+      else reject(new Error(String(x.status)));
+    };
+    x.onerror = x.ontimeout = () => reject(new Error('net'));
+    x.onabort = () => reject(new Error('abort'));
+    x.send(blob);
+  });
+}
+let lastDraw = 0;
+function draw() {
+  const j = job; if (!j) return;
+  const now = Date.now(); if (now - lastDraw < 120 && j.part) return; lastDraw = now;
+  const done = Math.min(j.total, j.offs.reduce((a, b) => a + b, 0) + j.part);
+  j.samples.push([now, done]); while (j.samples.length > 2 && now - j.samples[0][0] > 4000) j.samples.shift();
+  const [t0, d0] = j.samples[0];
+  const sp = now > t0 + 500 && !$('send-warn').classList.contains('err') ? (done - d0) / ((now - t0) / 1000) : 0;
+  const pct = j.total ? Math.floor(done / j.total * 100) : 100;
+  $('pct').textContent = pct; $('prog').style.width = pct + '%';
+  $('amount').textContent = `${bytes(done)} / ${bytes(j.total)}`;
+  $('speed').textContent = sp > 0 ? (sp / 1e6).toFixed(1) + ' MB/s' : '';
+  const left = sp > 0 ? (j.total - done) / sp : 0;
+  $('left').textContent = left > 0 ? (left >= 60 ? `약 ${Math.floor(left / 60)}분 ${Math.round(left % 60)}초 남음` : `약 ${Math.ceil(left)}초 남음`) : '';
+  // 파일 목록: 끝난 것 몇 개 + 지금 것 + 남은 것
+  const rows = [];
+  const doneCount = j.offs.filter((o, i) => o >= j.files[i].size).length;
+  if (doneCount) rows.push(`<div class="file"><span class="tag">완료</span><span class="fname">${doneCount}개 보냄</span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#6FA327" stroke-width="3"><path d="M5 12l5 5 9-10"/></svg></div>`);
+  const c = j.files[j.cur];
+  if (c && j.offs[j.cur] < c.size) {
+    const p = Math.floor((j.offs[j.cur] + j.part) / c.size * 100);
+    rows.push(`<div class="file"><span class="tag">${esc(ext(c.name))}</span><span class="fname">${esc(c.name)}<div class="prog thin"><div style="width:${p}%"></div></div></span><span class="fsize">${p}%</span></div>`);
+  }
+  const rest = j.files.length - doneCount - (c && j.offs[j.cur] < c.size ? 1 : 0);
+  if (rest > 0) rows.push(`<div class="file"><span class="tag">대기</span><span class="fname" style="color:var(--muted)">${rest}개 기다리는 중</span></div>`);
+  $('send-files').innerHTML = rows.join('');
+}
+function finish() {
+  const j = job; const secs = Math.max(1, Math.round((Date.now() - j.started) / 1000));
+  $('done-title').textContent = `${j.files.length}개를 보냈어요`;
+  $('done-sub').innerHTML = `${bytes(j.total)} · ${secs >= 60 ? Math.floor(secs / 60) + '분 ' : ''}${secs % 60}초<br>${esc(pcName || 'PC')}의 ${esc(j.dest || '')}에 저장됐어요`;
+  show('done');
+}
+$('cancel').onclick = () => { if (!job) return; job.cancelled = true; job.xhr?.abort(); keepAwake(false); job = null; show('home'); };
+$('again').onclick = () => show('home');
+
+// ── 시작 ──
+(async () => {
+  const m = location.pathname.match(/^\/j\/([A-Za-z0-9-]+)/);
+  if (token) {
+    try {
+      const s = await api('/api/state');
+      if (s.status !== 401) { setPc(s.pc); renderShared(s.shared || []); show('home'); poll(); history.replaceState(null, '', '/'); return; }
+    } catch {}
+    token = null; store.set('sid-token', null);
+  }
+  if (m) join(m[1]); else codeScreen();
+})();
+</script>
+</body>
+</html>

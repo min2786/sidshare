@@ -366,6 +366,58 @@ button { cursor: pointer; }
 .tool-dot.warn { background: #E8A15C; }
 .tool.alert { border-color: #F2BDB8; background: #FFF7F6; }
 .tool.fresh { border-color: #DCE9B4; background: linear-gradient(135deg, #F3F9E6, #FCF8DD); }
+.phone-tool { grid-column: span 2; flex-direction: row; align-items: center; gap: 10px; border-color: #C5E08F; background: linear-gradient(135deg, #F2F9E4, #FDF8D8); }
+.phone-tool .grow { display: flex; flex-direction: column; gap: 1px; }
+.tool-sub { font-size: 11px; color: var(--muted); }
+.phone-tool.live .tool-sub { color: var(--green-ink); font-weight: 600; }
+.dialog.phone-dlg { width: 860px; max-width: calc(100vw - 40px); }
+.dlg-grad { height: 6px; flex: none; background: var(--grad); }
+.ph-head { display: flex; align-items: flex-start; gap: 12px; padding: 18px 24px 0; }
+.ph-head h2 { margin: 0 0 4px; font-size: 19px; }
+.ph-body { display: flex; gap: 22px; padding: 18px 24px 0; min-height: 0; overflow: auto; }
+.ph-qr-col { width: 260px; flex: none; display: flex; flex-direction: column; align-items: center; }
+.ph-qr { width: 236px; height: 236px; padding: 16px; border: 1px solid var(--line); border-radius: 18px; position: relative; background: #fff; }
+.ph-qr #ph-qr, .ph-qr #ph-qr svg { width: 100%; height: 100%; display: block; }
+.ph-qr-logo { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); height: 16px; padding: 7px 9px; background: #fff; border-radius: 9px; box-sizing: content-box; }
+.ph-qr-title { font-size: 14px; font-weight: 700; margin-top: 12px; }
+.ph-qr-alt { text-align: center; line-height: 1.65; margin-top: 4px; }
+.ph-qr-alt b { color: var(--ink); font-size: 13px; }
+.ph-code { letter-spacing: 1px; }
+.ph-timer { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--muted); }
+.ph-left { display: flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px; background: #F1F3EE; }
+.ph-right { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+.ph-steps { display: flex; gap: 8px; }
+.ph-step { flex: 1; border-radius: 12px; padding: 9px 11px; border: 1px solid var(--line); }
+.ph-step.on { background: #F5FAEA; border-color: #B9D77F; }
+.ph-step-t { display: flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 700; }
+.ph-step-n { width: 20px; height: 20px; border-radius: 50%; background: var(--line); color: var(--muted); font-size: 11px; display: flex; align-items: center; justify-content: center; }
+.ph-step.on .ph-step-n { background: var(--ink); color: #fff; }
+.ph-step.past .ph-step-n { background: #6FA327; color: #fff; }
+.ph-step-d { font-size: 11px; color: var(--muted); margin-top: 3px; line-height: 1.45; }
+.ph-box { border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; }
+.ph-box.grow-box { flex: 1; min-height: 170px; }
+.ph-box-h { display: flex; justify-content: space-between; align-items: center; font-size: 13.5px; }
+.ph-wait { height: 70px; border: 1.5px dashed #D9DCD3; border-radius: 12px; background: #FAFBF8; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; font-size: 12.5px; color: var(--muted); margin-top: 4px; }
+.ph-dots { display: flex; gap: 5px; }
+.ph-dots span { width: 6px; height: 6px; border-radius: 50%; background: #8CC63F; animation: phb 1.2s infinite; }
+.ph-dots span:nth-child(2) { background: #C5E08F; animation-delay: .2s; }
+.ph-dots span:nth-child(3) { background: #F4D312; animation-delay: .4s; }
+@keyframes phb { 0%, 80%, 100% { opacity: .3; } 40% { opacity: 1; } }
+.ph-ask { border-radius: 12px; background: linear-gradient(90deg, #F2F9E4, #FDF8D8); padding: 11px 13px; display: flex; align-items: center; gap: 12px; margin-top: 4px; }
+.ph-dev { display: flex; align-items: center; gap: 12px; padding: 9px 11px; border-radius: 12px; background: var(--bg); margin-top: 4px; }
+.ph-dev-ic { width: 34px; height: 34px; border-radius: 10px; background: #fff; display: flex; align-items: center; justify-content: center; flex: none; }
+.ph-pill { font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 5px; background: #EAF5D6; color: #3F6610; }
+.ph-pill.idle { background: #F1F3EE; color: var(--muted); }
+.ph-shared { display: flex; flex-direction: column; gap: 5px; margin-top: 4px; overflow: auto; max-height: 150px; }
+.ph-file { display: flex; align-items: center; gap: 10px; padding: 6px 8px 6px 10px; border-radius: 10px; border: 1px solid var(--line2); font-size: 12.5px; }
+.ph-file .tag { font-size: 10.5px; font-weight: 700; padding: 2px 6px; border-radius: 5px; background: #F1F3EE; min-width: 34px; text-align: center; }
+.ph-file .grow { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ph-drop { margin-top: auto; border: 1.5px dashed #D9DCD3; border-radius: 10px; height: 40px; display: flex; align-items: center; justify-content: center; font-size: 12px; color: var(--muted); flex: none; }
+.ph-drop.over { border-color: #8CC63F; background: #F5FAEA; color: var(--green-ink); font-weight: 600; }
+.ph-foot { display: flex; align-items: center; gap: 14px; padding: 14px 24px 18px; font-size: 12.5px; color: var(--ink2); flex-wrap: wrap; }
+.ph-foot b { font-weight: 600; color: var(--ink); }
+.check.flat-row { margin: 0; }
+.ph-error { margin: 0 24px 16px; padding: 10px 12px; border-radius: 10px; background: #FFF2F0; color: #8A1C12; font-size: 12.5px; }
 .tool-new { font-size: 10.5px; font-weight: 700; color: #3F6610; }
 
 /* 기기 속도 배지·메뉴 */

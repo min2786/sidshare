@@ -72,6 +72,10 @@
             <span class="tool-top"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5"/><path d="M5 20h14"/></svg><span class="tool-new" id="tool-about-new" hidden>새 버전</span></span>
             <span class="tool-name">버전·업데이트</span>
           </button>
+          <button class="tool phone-tool" id="tool-phone">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="7" y="2.5" width="10" height="19" rx="2.2"/><path d="M11 18.5h2"/></svg>
+            <span class="grow"><span class="tool-name">휴대폰과 주고받기</span><span class="tool-sub" id="tool-phone-sub">QR로 연결 · 앱 설치 없음</span></span>
+          </button>
         </div>
       </div>
     </aside>
@@ -305,6 +309,44 @@
     </button>
     <button class="ver-link" data-go="about" title="버전 정보 · 업데이트">v<span id="ver"></span></button>
   </footer>
+</div>
+
+<!-- 휴대폰과 주고받기 -->
+<div id="phone" class="overlay" hidden>
+  <div class="dialog phone-dlg">
+    <div class="dlg-grad"></div>
+    <div class="ph-head">
+      <div class="grow"><h2>휴대폰과 주고받기</h2><div class="muted sm">같은 와이파이에 연결된 휴대폰이면 앱을 깔지 않아도 돼요. 아이폰 · 안드로이드 모두 가능해요.</div></div>
+      <button class="icon-btn" id="ph-close" aria-label="닫기"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 2l8 8M10 2L2 10" stroke="currentColor" stroke-width="1.6"/></svg></button>
+    </div>
+    <div class="ph-body">
+      <div class="ph-qr-col">
+        <div class="ph-qr"><div id="ph-qr"></div><img src="assets/sid-logo.png" alt="" class="ph-qr-logo"></div>
+        <div class="ph-qr-title">휴대폰 카메라로 찍으세요</div>
+        <div class="muted xs ph-qr-alt">QR이 안 되면 휴대폰 브라우저에<br><b class="num" id="ph-addr">-</b> 입력 후<br>코드 <b class="num ph-code" id="ph-code">-</b></div>
+        <div class="ph-timer"><span class="ph-left"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span class="num" id="ph-left">-</span></span><button class="link" id="ph-newcode">새 코드</button></div>
+      </div>
+      <div class="ph-right">
+        <div class="ph-steps" id="ph-steps"></div>
+        <div class="ph-box">
+          <div class="ph-box-h"><b>연결된 휴대폰</b><span class="muted xs">이 창을 닫아도 연결은 유지돼요</span></div>
+          <div id="ph-devices"></div>
+        </div>
+        <div class="ph-box grow-box">
+          <div class="ph-box-h"><b>휴대폰에서 받을 파일</b><button class="link" id="ph-add">파일 추가…</button></div>
+          <div class="muted xs">여기 올린 파일은 연결된 휴대폰 화면의 "PC에서 받기"에 보여요</div>
+          <div id="ph-shared" class="ph-shared"></div>
+          <div class="ph-drop">여기에 끌어다 놓기</div>
+        </div>
+      </div>
+    </div>
+    <div class="ph-foot">
+      <span>휴대폰에서 받은 파일 저장 위치 <b id="ph-dir">-</b> <button class="link" id="ph-dir-change">바꾸기</button></span>
+      <div class="grow"></div>
+      <label class="check flat-row"><input type="checkbox" id="ph-ask" checked>처음 보는 휴대폰은 허용 묻기</label>
+    </div>
+    <div class="ph-error" id="ph-error" hidden></div>
+  </div>
 </div>
 
 <!-- 받기 요청 -->
