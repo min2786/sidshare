@@ -38,6 +38,7 @@
         <button class="link" id="select-all" hidden>전체 선택</button>
       </div>
       <div id="peers" class="peers"></div>
+      <div id="offline" class="peers offline" hidden></div>
       <div id="peers-empty" class="peers-empty" hidden>
         같은 네트워크의 SID Share를 찾는 중이에요.<br>한참 지나도 안 보이면 IP로 직접 연결하세요.
       </div>
@@ -132,6 +133,7 @@
 
       <div class="queue-head">
         <h2>전송 대기열</h2>
+        <button class="link hs-open" data-go="history">전체 기록 검색 →</button>
         <div class="tabs" id="tabs">
           <button data-tab="all" class="on">전체 <span class="num" id="cnt-all">0</span></button>
           <button data-tab="active">진행 중 <span class="num" id="cnt-active">0</span></button>
@@ -141,6 +143,26 @@
       <div id="queue" class="queue"></div>
       <div id="queue-empty" class="queue-empty">아직 전송 기록이 없어요</div>
     </main>
+
+    <!-- 전송 기록 검색 -->
+    <section class="page view" id="view-history" hidden>
+      <div class="page-head">
+        <button class="icon-btn" data-go="main" aria-label="메인으로"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button>
+        <h1>전송 기록</h1>
+        <div class="chips" id="hs-kinds">
+          <button data-kind="all" class="on">전체</button>
+          <button data-kind="send">보냄</button>
+          <button data-kind="recv">받음</button>
+        </div>
+        <div class="grow"></div>
+        <span class="muted sm num" id="hs-count"></span>
+      </div>
+      <div class="hs-body">
+        <div class="grad-line"></div>
+        <input id="hs-q" type="search" placeholder="파일 이름, 상대 PC, 날짜(2026-12-22)로 찾기" autocomplete="off">
+        <div id="hs-list" class="queue"></div>
+      </div>
+    </section>
 
     <!-- 로그 -->
     <section class="page view" id="view-logs" hidden>

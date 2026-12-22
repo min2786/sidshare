@@ -10,7 +10,10 @@ let dragOver = null;        // 끌어다 놓는 중 포인터 아래 기기
 const openGroups = new Set();
 const closedGroups = new Set();
 const usable = (p) => p.compat !== 'peer_old' && p.compat !== 'me_old';
-const chosenPeers = () => (state?.peers || []).filter((p) => selected.has(p.addr));
+// 꺼져 있는 기기는 'off:ID' 를 주소 자리에 써서 고른다 (예약 전송)
+const offPeers = () => (state?.offline || []).map((k) => ({ ...k, addr: 'off:' + k.id, real: k.addr, offline: true, compat: 'unknown' }));
+const allPeers = () => [...(state?.peers || []), ...offPeers()];
+const chosenPeers = () => allPeers().filter((p) => selected.has(p.addr));
 let openMenu = null;      // ⋯ 메뉴가 열린 기기
 let spKey = null;         // 속도 테스트 상대
 let spDisk = null;        // 속도 테스트 디스크
@@ -65,7 +68,9 @@ function render() {
   le.hidden = !state.listen_error; le.textContent = state.listen_error || '';
 
   // 기기 (체크박스로 여러 명 선택)
-  const live = new Set(state.peers.map((p) => p.addr));
+  // 골라 둔 꺼진 기기가 켜지면 선택을 그대로 옮긴다
+  for (const p of state.peers) if (selected.delete('off:' + p.id)) selected.add(p.addr);
+  const live = new Set(allPeers().map((p) => p.addr));
   for (const x of [...selected]) if (!live.has(x)) selected.delete(x);
   if (!selected.size && state.peers.length === 1 && !autoPicked) { selected.add(state.peers[0].addr); autoPicked = true; }
   $('peer-count').textContent = state.peers.length;
@@ -73,6 +78,16 @@ function render() {
   const okPeers = state.peers.filter(usable);
   const allOn = okPeers.length > 0 && okPeers.every((p) => selected.has(p.addr));
   $('select-all').hidden = okPeers.length < 2;
+  $('offline').hidden = !state.offline.length;
+  $('offline').innerHTML = state.offline.length ? '<div class="off-head">꺼져 있음 · 고르면 예약 전송</div>' + offPeers().map((p) => `
+    <div class="peer-row off ${selected.has(p.addr) ? 'on' : ''} ${dragOver === p.addr ? 'drop-over' : ''}" data-row="${esc(p.addr)}">
+      <button class="peer-check" data-check="${esc(p.addr)}" aria-label="${esc(p.name)} 선택"><span class="box">${selected.has(p.addr) ? CHECK : ''}</span></button>
+      <button class="peer" data-peer="${esc(p.addr)}">
+        <span class="peer-icon">${p.os === 'macos' ? ICON_MAC : ICON_PC}</span>
+        <span class="grow"><span class="peer-name" style="display:block">${esc(p.name)}</span><span class="peer-meta" style="display:block">마지막으로 본 날 ${esc(p.seen.slice(5))}</span></span>
+      </button>
+      <button class="icon-btn off-x" data-forget="${esc(p.id)}" aria-label="목록에서 지우기" title="목록에서 지우기">${IC_X}</button>
+    </div>`).join('') : '';
   $('select-all').textContent = allOn ? '선택 해제' : '전체 선택';
   $('peers').innerHTML = state.peers.map((p) => {
     const on = selected.has(p.addr);
@@ -213,6 +228,7 @@ function jobLook(j) {
   const p = pct.toFixed(0) + '%';
   const verb = j.kind === 'send' ? '보내는 중' : '받는 중';
   switch (j.state) {
+    case 'waiting': return { cls: '', st: 'st-warn', label: '예약됨', bar: '' };
     case 'asking': return { cls: '', st: 'st-warn', label: '수락 대기', bar: '' };
     case 'connecting': return { cls: '', st: '', label: j.kind === 'send' ? '연결 중' : '대기', bar: '' };
     case 'running': return { cls: '', st: 'st-ok', label: `${verb} ${p}`, bar: '' };
@@ -226,7 +242,7 @@ function jobLook(j) {
   }
 }
 
-const ACTIVE = ['asking', 'connecting', 'running', 'retrying', 'interrupted', 'paused'];
+const ACTIVE = ['waiting', 'asking', 'connecting', 'running', 'retrying', 'interrupted', 'paused'];
 
 function renderQueue() {
   const jobs = state.jobs;
@@ -274,7 +290,7 @@ function jobActions(j, compact) {
   if (j.kind === 'send' && ['running', 'connecting', 'retrying'].includes(j.state)) a += `<button class="icon-btn" data-act="pause" data-id="${j.id}" aria-label="일시정지" title="일시정지">${IC_PAUSE}</button>`;
   if (j.kind === 'send' && ['paused', 'failed'].includes(j.state)) a += `<button class="icon-btn" data-act="resume" data-id="${j.id}" aria-label="이어서 보내기" title="이어서 보내기">${IC_PLAY}</button>`;
   if (j.kind === 'recv' && j.dest) a += `<button class="icon-btn" data-act="open" data-path="${esc(j.dest)}" aria-label="폴더 열기" title="폴더 열기">${IC_FOLDER}</button>`;
-  if (!compact && (!ACTIVE.includes(j.state) || j.state === 'paused')) a += `<button class="icon-btn" data-act="remove" data-id="${j.id}" aria-label="목록에서 지우기" title="목록에서 지우기">${IC_X}</button>`;
+  if (!compact && (!ACTIVE.includes(j.state) || ['paused', 'waiting'].includes(j.state))) a += `<button class="icon-btn" data-act="remove" data-id="${j.id}" aria-label="목록에서 지우기" title="목록에서 지우기">${IC_X}</button>`;
   return a;
 }
 
@@ -306,14 +322,15 @@ function groupRow(gid, members) {
   const nDone = cnt((m) => m.state === 'done');
   const nRun = cnt((m) => m.state === 'running');
   const nWait = cnt((m) => ['connecting', 'asking'].includes(m.state));
+  const nLater = cnt((m) => m.state === 'waiting');
   const nProb = cnt((m) => ['retrying', 'interrupted', 'paused', 'failed', 'declined', 'incompatible'].includes(m.state));
-  const parts = [nDone && `완료 ${nDone}`, nRun && `보내는 중 ${nRun}`, nWait && `수락 대기 ${nWait}`, nProb && `확인 필요 ${nProb}`].filter(Boolean).join(' · ');
+  const parts = [nDone && `완료 ${nDone}`, nRun && `보내는 중 ${nRun}`, nWait && `수락 대기 ${nWait}`, nLater && `예약 ${nLater}`, nProb && `확인 필요 ${nProb}`].filter(Boolean).join(' · ');
   const allDone = nDone === members.length;
   const speed = members.reduce((a, m) => a + (m.state === 'running' ? m.speed : 0), 0);
   const open = !closedGroups.has(gid) && (openGroups.has(gid) || !allDone);
   const anyRunning = members.some((m) => ['running', 'connecting', 'retrying'].includes(m.state));
   const anyPaused = members.some((m) => ['paused', 'failed'].includes(m.state));
-  const inactive = members.every((m) => !ACTIVE.includes(m.state) || m.state === 'paused');
+  const inactive = members.every((m) => !ACTIVE.includes(m.state) || ['paused', 'waiting'].includes(m.state));
   const L = allDone ? { st: 'st-ok', label: '모두 완료' } : nProb ? { st: 'st-warn', label: `전체 ${pct.toFixed(0)}%` } : { st: 'st-ok', label: `전체 ${pct.toFixed(0)}%` };
   return `
       <div class="group-job">
@@ -421,15 +438,16 @@ function loop() {
 }
 
 async function sendTo(addrs, paths) {
-  const ps = state.peers.filter((x) => addrs.includes(x.addr));
+  const ps = allPeers().filter((x) => addrs.includes(x.addr));
   if (!ps.length || !paths.length) return;
   const old = ps.find((p) => !usable(p));
   if (old?.compat === 'peer_old') { toast(`${old.name}의 SID Share가 옛 버전이라 보낼 수 없어요. 상대 PC에서 업데이트가 필요해요.`); return; }
   if (old?.compat === 'me_old') { toast('이 PC의 SID Share를 먼저 업데이트하세요.'); goUpdate(); return; }
   try {
-    if (ps.length === 1) await invoke('send_paths', { peerName: ps[0].name, peerAddr: ps[0].addr, paths });
-    else await invoke('send_paths_multi', { targets: ps.map((p) => ({ name: p.name, addr: p.addr })), paths });
-    toast(ps.length === 1 ? `${ps[0].name}에게 보내기 시작` : `${ps.length}명에게 보내기 시작`);
+    const off = ps.filter((p) => p.offline).length;
+    if (ps.length === 1 && !off) await invoke('send_paths', { peerName: ps[0].name, peerAddr: ps[0].addr, paths });
+    else await invoke('send_paths_multi', { targets: ps.map((p) => (p.offline ? { name: p.name, addr: p.real, offline_id: p.id } : { name: p.name, addr: p.addr })), paths });
+    toast(off === ps.length ? '예약했어요. 상대가 켜지면 보내요' : off ? `${ps.length - off}명에게 보내고, ${off}명은 예약했어요` : ps.length === 1 ? `${ps[0].name}에게 보내기 시작` : `${ps.length}명에게 보내기 시작`);
     refresh();
   } catch (e) { toast(String(e)); }
 }
@@ -438,6 +456,16 @@ async function pick(directory) {
   return invoke('plugin:dialog|open', { options: { directory, multiple: true, title: directory ? '보낼 폴더' : '보낼 파일' } });
 }
 
+$('offline').addEventListener('click', async (e) => {
+  const f = e.target.closest('[data-forget]');
+  if (f) { selected.delete('off:' + f.dataset.forget); await invoke('forget_peer', { id: f.dataset.forget }); refresh(); return; }
+  const c = e.target.closest('[data-check]');
+  const addr = c?.dataset.check || e.target.closest('[data-peer]')?.dataset.peer;
+  if (!addr) return;
+  if (c || e.ctrlKey || e.metaKey) selected.has(addr) ? selected.delete(addr) : selected.add(addr);
+  else { selected.clear(); selected.add(addr); }
+  render();
+});
 $('peers').addEventListener('click', (e) => {
   const more = e.target.closest('[data-more]');
   if (more) { e.stopPropagation(); openMenu = openMenu === more.dataset.more ? null : more.dataset.more; render(); return; }
@@ -582,7 +610,7 @@ function setDragOver(addr) {
 }
 function showDrag(pos) {
   const chosen = chosenPeers().filter(usable);
-  const over = state?.peers.find((p) => p.addr === dragOver);
+  const over = allPeers().find((p) => p.addr === dragOver);
   const g = $('drag-ghost');
   const r = window.devicePixelRatio || 1;
   if (pos) { g.style.left = pos.x / r + 18 + 'px'; g.style.top = pos.y / r + 14 + 'px'; }
@@ -590,7 +618,7 @@ function showDrag(pos) {
   let target, warn = false;
   if (over) {
     if (!usable(over)) { target = `${over.name}: 버전이 달라 보낼 수 없어요`; warn = true; }
-    else target = `→ ${over.name} 님에게만`;
+    else target = over.offline ? `→ ${over.name} 님이 켜지면 보내기` : `→ ${over.name} 님에게만`;
   } else if (chosen.length > 1) target = `→ ${chosen.length}명에게 보내기`;
   else if (chosen.length === 1) target = `→ ${chosen[0].name} 님에게 보내기`;
   else { target = '받을 기기 위에 놓거나 먼저 고르세요'; warn = true; }
@@ -638,7 +666,7 @@ T.webview.getCurrentWebview().onDragDropEvent(async (ev) => {
     const over = peerAt(p.position);
     hideDrag();
     if (over) {
-      const op = state.peers.find((x) => x.addr === over);
+      const op = allPeers().find((x) => x.addr === over);
       if (op && usable(op)) { selected.clear(); selected.add(over); }
       sendTo([over], p.paths);
     } else if (selected.size) {
@@ -654,7 +682,8 @@ T.webview.getCurrentWebview().onDragDropEvent(async (ev) => {
 let view = 'main';
 function go(v) {
   view = v;
-  for (const id of ['main', 'logs', 'net', 'about', 'speed']) $('view-' + id).hidden = id !== v;
+  for (const id of ['main', 'logs', 'net', 'about', 'speed', 'history']) $('view-' + id).hidden = id !== v;
+  if (v === 'history') { loadHistory(); $('hs-q').focus(); }
   if (v === 'speed') renderSpeed();
   if (v === 'logs') loadLogs();
   if (v === 'net') loadNet();
@@ -664,6 +693,41 @@ document.addEventListener('click', (e) => {
   if (openMenu && !e.target.closest('#peer-menu-host') && !e.target.closest('[data-more]')) { openMenu = null; render(); }
   const b = e.target.closest('[data-go]'); if (!b) return;
   go(b.dataset.go);
+});
+
+// ───────── 전송 기록 검색 ─────────
+let hsKind = 'all';
+let hsSeq = 0;
+const HS_STATE = { done: ['st-ok', '완료'], declined: ['st-err', '거절됨'], failed: ['st-err', '실패'], incompatible: ['st-warn', '버전 다름'] };
+async function loadHistory() {
+  const seq = ++hsSeq;
+  const q = $('hs-q').value.trim();
+  const r = await invoke('search_history', { q, kind: hsKind });
+  if (seq !== hsSeq) return; // 더 나중에 친 검색어가 있으면 버린다
+  $('hs-count').textContent = r.total > r.items.length ? `${n(r.total)}건 중 최근 ${r.items.length}건` : `${n(r.total)}건`;
+  $('hs-list').innerHTML = r.items.length ? r.items.map((h) => {
+    const [cls, label] = HS_STATE[h.state] || ['', h.state];
+    return `<div class="job">
+      <div class="job-dir ${h.kind}">${h.kind === 'send' ? '↑' : '↓'}</div>
+      <div class="grow">
+        <div class="job-top"><span class="job-title">${esc(h.title)}</span><span class="job-peer">${h.kind === 'send' ? '→' : '←'} ${esc(h.peer)}</span></div>
+        ${h.hit ? `<div class="hs-hit">찾은 파일: ${esc(h.hit)}</div>` : ''}
+        <div class="job-bottom"><span title="${esc(h.dest || '')}">${esc(h.when)} · ${bytes(h.total)} · ${n(h.files)}개 파일${h.dest ? ' · ' + esc(h.dest) : ''}</span><span class="job-state ${cls}">${label}</span></div>
+      </div>
+      <div class="job-actions">${h.dest ? `<button class="icon-btn" data-open="${esc(h.dest)}" aria-label="폴더 열기" title="폴더 열기">${IC_FOLDER}</button>` : ''}</div>
+    </div>`;
+  }).join('') : `<div class="queue-empty">${q ? '찾는 기록이 없어요' : '아직 기록이 없어요. 이 버전부터 쌓여요.'}</div>`;
+}
+let hsTimer = null;
+$('hs-q').oninput = () => { clearTimeout(hsTimer); hsTimer = setTimeout(loadHistory, 150); };
+$('hs-kinds').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-kind]'); if (!b) return;
+  hsKind = b.dataset.kind;
+  for (const x of $('hs-kinds').children) x.classList.toggle('on', x === b);
+  loadHistory();
+});
+$('hs-list').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-open]'); if (b) invoke('reveal', { path: b.dataset.open });
 });
 
 // ───────── 로그 ─────────

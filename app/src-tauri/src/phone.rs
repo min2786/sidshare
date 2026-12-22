@@ -34,7 +34,7 @@ pub enum Event {
     Ask { name: String },
     /// 받는 중 (화면의 작업 한 줄)
     Progress { id: String, peer: String, title: String, files: usize, total: u64, done: u64, dest: String },
-    Done { id: String, peer: String, files: usize, total: u64, dest: String },
+    Done { id: String, peer: String, files: usize, total: u64, dest: String, names: Vec<String> },
     /// 한동안 아무것도 오지 않음 (화면을 껐거나 와이파이가 끊김)
     Stalled { id: String },
     /// 허용한 휴대폰 목록이 바뀜 (설정에 저장)
@@ -64,6 +64,11 @@ struct UpFile {
     path: PathBuf,
     done: u64,
     complete: bool,
+}
+
+/// 기록 검색용 파일 이름
+fn file_names(files: &[UpFile]) -> Vec<String> {
+    files.iter().take(crate::history::MAX_NAMES).filter_map(|f| f.path.file_name().map(|n| n.to_string_lossy().into_owned())).collect()
 }
 
 struct Upload {
@@ -562,7 +567,7 @@ async fn up_start(State(hub): S, headers: HeaderMap, Query(q): Q, Json(r): Json<
     let up = Upload { peer, dir: dir.clone(), title, files, total, active: Instant::now(), finished, stalled: false };
     hub.progress(&id, &up);
     if finished {
-        let _ = hub.ev.send(Event::Done { id: id.clone(), peer: up.peer.clone(), files: up.files.len(), total, dest: dir.to_string_lossy().into_owned() });
+        let _ = hub.ev.send(Event::Done { id: id.clone(), peer: up.peer.clone(), files: up.files.len(), total, dest: dir.to_string_lossy().into_owned(), names: file_names(&up.files) });
     }
     hub.inner.lock().unwrap().uploads.insert(id.clone(), up);
     Json(json!({ "id": id, "offsets": offsets, "dest": dir.to_string_lossy() })).into_response()
@@ -633,7 +638,7 @@ async fn up_chunk(State(hub): S, headers: HeaderMap, Query(q): Q, UrlPath((id, i
         hub.progress(&id, u);
         if !u.finished && u.files.iter().all(|f| f.complete) {
             u.finished = true;
-            let _ = hub.ev.send(Event::Done { id: id.clone(), peer: u.peer.clone(), files: u.files.len(), total: u.total, dest: u.dir.to_string_lossy().into_owned() });
+            let _ = hub.ev.send(Event::Done { id: id.clone(), peer: u.peer.clone(), files: u.files.len(), total: u.total, dest: u.dir.to_string_lossy().into_owned(), names: file_names(&u.files) });
         }
     }
     Json(json!({ "len": len })).into_response()

@@ -481,3 +481,18 @@ button { cursor: pointer; }
 .speed-setup > .grow { flex: 1 1 100%; }
 .sp-disk { flex: 1; }
 .peer-meta { display: flex !important; flex-wrap: wrap; align-items: center; gap: 2px 0; }
+
+/* 꺼진 기기 (예약 전송) */
+.peers.offline { flex: none; max-height: 190px; margin-top: 8px; }
+.off-head { font-size: 11.5px; font-weight: 700; color: var(--muted); padding: 0 8px 2px; }
+.peer-row.off .peer-icon, .peer-row.off .peer-name { opacity: .6; }
+.off-x { border: 0; background: transparent; width: 26px; height: 26px; margin-right: 4px; visibility: hidden; }
+.peer-row.off:hover .off-x, .off-x:focus-visible { visibility: visible; }
+
+/* 전송 기록 검색 */
+.hs-open { margin-left: auto; margin-right: 10px; }
+.hs-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; padding: 14px 18px 0; }
+.hs-body .grad-line { border-radius: 2px; flex: none; min-height: 4px; }
+#hs-q { height: 42px; flex: none; border: 1px solid var(--line); border-radius: 10px; padding: 0 14px; font-size: 14px; background: #fff; }
+#hs-q:focus { outline: 2px solid var(--lime); outline-offset: -1px; }
+.hs-hit { font-size: 11.5px; color: var(--green-ink); margin-top: 3px; word-break: break-all; }
