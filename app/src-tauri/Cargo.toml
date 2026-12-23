@@ -1,6 +1,6 @@
 [package]
 name = "sidshare-app"
-version = "0.2.10"
+version = "0.2.11"
 edition = "2021"
 description = "SID Share"
 
@@ -30,7 +30,12 @@ tower-http = { version = "0.6", features = ["fs"] }
 futures-util = "0.3"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 blake3 = "1"
+ring = "0.17"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+mdns-sd = { version = "0.23", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

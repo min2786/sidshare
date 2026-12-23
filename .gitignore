@@ -2,3 +2,5 @@ target/
 *.sidpart
 .sidshare/
 app/src-tauri/gen/
+ios/build/
+xcuserdata/

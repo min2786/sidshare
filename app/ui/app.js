@@ -9,6 +9,8 @@ let autoPicked = false;
 let dragOver = null;        // 끌어다 놓는 중 포인터 아래 기기
 const openGroups = new Set();
 const closedGroups = new Set();
+const isPhone = (p) => p.os === 'ios';
+const peerIcon = (p) => (p.manual ? ICON_LINK : isPhone(p) ? PH_IC : p.os === 'macos' ? ICON_MAC : ICON_PC);
 const usable = (p) => p.compat !== 'peer_old' && p.compat !== 'me_old';
 // 꺼져 있는 기기는 'off:ID' 를 주소 자리에 써서 고른다 (예약 전송)
 const offPeers = () => (state?.offline || []).map((k) => ({ ...k, addr: 'off:' + k.id, real: k.addr, offline: true, compat: 'unknown' }));
@@ -83,8 +85,8 @@ function render() {
     <div class="peer-row off ${selected.has(p.addr) ? 'on' : ''} ${dragOver === p.addr ? 'drop-over' : ''}" data-row="${esc(p.addr)}">
       <button class="peer-check" data-check="${esc(p.addr)}" aria-label="${esc(p.name)} 선택"><span class="box">${selected.has(p.addr) ? CHECK : ''}</span></button>
       <button class="peer" data-peer="${esc(p.addr)}">
-        <span class="peer-icon">${p.os === 'macos' ? ICON_MAC : ICON_PC}</span>
-        <span class="grow"><span class="peer-name" style="display:block">${esc(p.name)}</span><span class="peer-meta" style="display:block">마지막으로 본 날 ${esc(p.seen.slice(5))}</span></span>
+        <span class="peer-icon">${peerIcon(p)}</span>
+        <span class="grow"><span class="peer-name" style="display:block">${esc(p.name)}</span><span class="peer-meta" style="display:block">${isPhone(p) ? '아이폰 · 앱을 켜면 보내요' : `마지막으로 본 날 ${esc(p.seen.slice(5))}`}</span></span>
       </button>
       <button class="icon-btn off-x" data-forget="${esc(p.id)}" aria-label="목록에서 지우기" title="목록에서 지우기">${IC_X}</button>
     </div>`).join('') : '';
@@ -96,13 +98,13 @@ function render() {
     <div class="peer-row ${on ? 'on' : ''} ${old ? 'old' : ''} ${dragOver === p.addr ? 'drop-over' : ''}" data-row="${esc(p.addr)}">
       <button class="peer-check" data-check="${esc(p.addr)}" aria-label="${esc(p.name)} 선택" title="${old ? '버전이 달라 고를 수 없어요' : '여러 명 고르기'}" ${old ? 'disabled' : ''}><span class="box">${on ? CHECK : ''}</span></button>
       <button class="peer" data-peer="${esc(p.addr)}">
-        <span class="peer-icon">${p.manual ? ICON_LINK : p.os === 'macos' ? ICON_MAC : ICON_PC}</span>
+        <span class="peer-icon">${peerIcon(p)}</span>
         <span class="grow">
           <span class="peer-name" style="display:block">${esc(p.name)}</span>
-          <span class="peer-meta" style="display:block">${dragOver === p.addr ? '<b class="st-ok">여기에 놓으면 이 기기에만 보내요</b>' : `${esc(OS[p.os] || p.os)} · ${p.ver ? 'v' + esc(p.ver) : esc(p.addr.split(':')[0])}${p.compat === 'peer_old' ? '<span class="ver-tag">업데이트 필요</span>' : p.compat === 'me_old' ? '<span class="ver-tag">이 PC가 옛 버전</span>' : ''}${speedTag(p)}`}</span>
+          <span class="peer-meta" style="display:block">${dragOver === p.addr ? '<b class="st-ok">여기에 놓으면 이 기기에만 보내요</b>' : isPhone(p) ? '아이폰 · 앱 켜짐' : `${esc(OS[p.os] || p.os)} · ${p.ver ? 'v' + esc(p.ver) : esc(p.addr.split(':')[0])}${p.compat === 'peer_old' ? '<span class="ver-tag">업데이트 필요</span>' : p.compat === 'me_old' ? '<span class="ver-tag">이 PC가 옛 버전</span>' : ''}${speedTag(p)}`}</span>
         </span>
       </button>
-      <button class="peer-more ${openMenu === p.addr ? 'on' : ''}" data-more="${esc(p.addr)}" aria-label="${esc(p.name)} 메뉴"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="19" cy="12" r="1.8" fill="currentColor"/></svg></button>
+      ${isPhone(p) ? '' : `<button class="peer-more ${openMenu === p.addr ? 'on' : ''}" data-more="${esc(p.addr)}" aria-label="${esc(p.name)} 메뉴"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="19" cy="12" r="1.8" fill="currentColor"/></svg></button>`}
     </div>`;
   }).join('');
   // ⋯ 메뉴: 사이드바 스크롤에 잘리지 않게 화면 위에 띄운다
@@ -797,7 +799,7 @@ $('log-export').onclick = async () => {
   try { await invoke('export_logs', { path: p }); toast('로그를 저장했어요'); } catch (e) { toast(String(e)); }
 };
 $('log-send').onclick = () => {
-  const peers = state?.peers || [];
+  const peers = (state?.peers || []).filter((p) => !isPhone(p));
   $('pick-peer-list').innerHTML = peers.length ? peers.map((p) => `<button class="peer" data-sendlog="${esc(p.addr)}"><span class="peer-icon">${p.os === 'macos' ? ICON_MAC : ICON_PC}</span><span class="grow"><span class="peer-name" style="display:block">${esc(p.name)}</span><span class="peer-meta" style="display:block">${esc(p.addr.split(':')[0])}</span></span></button>`).join('') : '<div class="empty-note">보낼 수 있는 기기가 없어요</div>';
   $('pick-peer').hidden = false;
 };
@@ -961,8 +963,11 @@ function renderAbout() {
     $('ab-text').textContent = '진행 중인 전송은 업데이트 후 끊긴 지점부터 이어져요';
   } else if (checkError) {
     $('ab-icon').innerHTML = '!';
-    $('ab-title').textContent = '확인하지 못했어요';
-    $('ab-text').textContent = '인터넷 연결을 확인하세요 · ' + checkError;
+    // 새 릴리스에 이 OS용 설치 파일이 빠져 있을 때 (인터넷 문제가 아님)
+    const missing = /fallback platforms|platform .* was not found/i.test(checkError);
+    const os = OSNAME[state.me.os] || state.me.os;
+    $('ab-title').textContent = missing ? `${os}용 새 버전이 아직 없어요` : '확인하지 못했어요';
+    $('ab-text').textContent = missing ? `새 버전에 ${os}용 파일이 아직 올라오지 않았어요. 지금 버전은 그대로 쓸 수 있어요.` : '인터넷 연결을 확인하세요 · ' + checkError;
   } else {
     $('ab-icon').innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg>';
     $('ab-title').textContent = '최신 버전이에요';
@@ -1036,8 +1041,8 @@ function renderSpeed() {
   if (!state) return;
   const sp = state.speed;
   const running = ['ping', 'up1', 'upn', 'down', 'disk'].includes(sp.stage);
-  const cands = state.peers.filter(usable);
-  if (!spKey || !cands.some((p) => p.key === spKey)) spKey = (chosenPeers()[0] || cands[0])?.key || null;
+  const cands = state.peers.filter((p) => usable(p) && !isPhone(p));
+  if (!spKey || !cands.some((p) => p.key === spKey)) spKey = (chosenPeers().find((p) => !isPhone(p)) || cands[0])?.key || null;
   const peer = cands.find((p) => p.key === spKey);
   $('sp-peers').innerHTML = cands.length ? cands.map((p) => `<button class="pchip ${p.key === spKey ? 'on' : ''}" data-sp="${esc(p.key)}" ${running ? 'disabled' : ''}><span class="dot"></span>${esc(p.name)}</button>`).join('') : '<span class="muted sm">측정할 수 있는 기기가 없어요</span>';
   if (spDisk === null) spDisk = state.recent_dirs[0]?.path || '';
@@ -1145,6 +1150,7 @@ $('ph-ask').onchange = async (e) => { await invoke('phone_set_ask', { on: e.targ
 $('ph-devices').addEventListener('click', async (e) => {
   const b = e.target.closest('[data-ph]'); if (!b) return;
   if (b.dataset.ph === 'allow' || b.dataset.ph === 'deny') await invoke('phone_decide', { id: b.dataset.id, allow: b.dataset.ph === 'allow' });
+  if (b.dataset.ph === 'forget-web') await invoke('phone_forget_web');
   if (b.dataset.ph === 'cut') await invoke('phone_disconnect', { id: b.dataset.id });
   refresh();
 });
@@ -1165,7 +1171,7 @@ function renderPhone() {
   $('tool-phone-sub').textContent = ph.pending.length ? '연결 요청이 왔어요' : live.length ? `${live.length}대 연결됨` : 'QR로 연결 · 앱 설치 없음';
   if (!phoneOpen) return;
   phoneTick();
-  const key = JSON.stringify([ph.qr.length, ph.url, ph.pending, ph.devices, ph.shared, ph.dir, ph.ask, state.jobs.filter((j) => ph.devices.some((d) => d.job === j.id)).map((j) => [j.done, j.state, j.speed])]);
+  const key = JSON.stringify([ph.qr.length, ph.url, ph.pending, ph.devices, ph.shared, ph.dir, ph.ask, ph.web_idle, state.jobs.filter((j) => ph.devices.some((d) => d.job === j.id)).map((j) => [j.done, j.state, j.speed])]);
   if (key === phoneKey) return; phoneKey = key;
   $('ph-qr').innerHTML = ph.qr;
   const host = ph.url.replace(/^http:\/\//, '').replace(/\/j\/.*$/, '');
@@ -1182,12 +1188,13 @@ function renderPhone() {
   h += ph.devices.map((d) => {
     const j = d.job && state.jobs.find((x) => x.id === d.job);
     const pct = j && j.total ? Math.min(100, j.done / j.total * 100) : 0;
-    const detail = j ? `${esc(j.title)} · ${bytes(j.done)} / ${bytes(j.total)}${j.speed > 0 ? ' · ' + mbps(j.speed) : ''}` : `${esc(d.ip)} · ${d.active ? '연결됨' : '화면이 꺼져 있어요'}`;
-    return `<div class="ph-dev"><span class="ph-dev-ic">${PH_IC}</span><div class="grow"><div style="display:flex;align-items:center;gap:6px"><b class="sm">${esc(d.name)}</b><span class="ph-pill ${j || d.active ? '' : 'idle'}">${j ? '받는 중' : d.active ? '연결됨' : '쉬는 중'}</span></div>
+    const detail = j ? `${esc(j.title)} · ${bytes(j.done)} / ${bytes(j.total)}${j.speed > 0 ? ' · ' + mbps(j.speed) : ''}` : d.ip ? `${esc(d.ip)} · ${d.active ? '연결됨' : '화면이 꺼져 있어요'}` : '앱에서 열면 자동으로 연결돼요';
+    return `<div class="ph-dev"><span class="ph-dev-ic">${PH_IC}</span><div class="grow"><div style="display:flex;align-items:center;gap:6px"><b class="sm">${esc(d.name)}</b><span class="ph-pill ${j || d.active ? '' : 'idle'}">${j ? '받는 중' : d.active ? '연결됨' : d.ip ? '쉬는 중' : '등록됨'}</span></div>
       <div class="muted xs" style="margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${detail}</div>${j ? `<div class="bar"><div style="width:${pct}%"></div></div>` : ''}</div>
-      <button class="btn sm" data-ph="cut" data-id="${esc(d.id)}">연결 끊기</button></div>`;
+      <button class="btn sm" data-ph="cut" data-id="${esc(d.id)}">${d.ip ? '연결 끊기' : '등록 해제'}</button></div>`;
   }).join('');
   if (!h) h = '<div class="ph-wait"><span class="ph-dots"><span></span><span></span><span></span></span>휴대폰이 연결되기를 기다리는 중</div>';
+  if (ph.web_idle) h += `<div class="ph-dev"><div class="grow muted xs">웹으로 허용했던 휴대폰 ${ph.web_idle}대</div><button class="btn sm" data-ph="forget-web">모두 해제</button></div>`;
   $('ph-devices').innerHTML = h;
   const EXT = (n) => { const i = n.lastIndexOf('.'); return i > 0 ? n.slice(i + 1, i + 5).toUpperCase() : 'FILE'; };
   $('ph-shared').innerHTML = ph.shared.map((f, i) => `<div class="ph-file"><span class="tag">${esc(EXT(f.name))}</span><span class="grow">${esc(f.name)}</span><span class="muted xs num">${bytes(f.size)}</span><button class="icon-btn" style="width:26px;height:26px" data-unshare="${i}" aria-label="빼기" title="빼기">${IC_X}</button></div>`).join('');

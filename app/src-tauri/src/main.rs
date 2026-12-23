@@ -5,6 +5,7 @@
 mod history;
 mod logs;
 mod net;
+mod mdns;
 mod phone;
 mod shellmenu;
 
@@ -58,6 +59,9 @@ struct Config {
     /// 한 번 허용한 휴대폰 (브라우저 저장소의 기기 ID)
     #[serde(default)]
     phone_trusted: Vec<String>,
+    /// 등록한 휴대폰 앱 (비밀 키 포함, 화면이나 로그에 내보내지 않는다)
+    #[serde(default)]
+    phone_registered: Vec<phone::Registered>,
 }
 
 fn yes() -> bool {
@@ -84,6 +88,7 @@ impl Default for Config {
             phone_dir: None,
             phone_ask: true,
             phone_trusted: Vec::new(),
+            phone_registered: Vec::new(),
         }
     }
 }
@@ -392,8 +397,13 @@ fn record(st: &AppState, id: &str) {
     let Some(j) = g.jobs.iter().find(|j| j.id == id) else { return };
     let (names, dest) = if j.kind == "send" {
         let c = g.sends.get(id);
+        if c.is_none() {
+            // 휴대폰으로 보낸 작업
+            (g.recv_names.get(id).cloned().unwrap_or_default(), j.dest.clone())
+        } else {
         let files: Vec<(String, u64)> = c.and_then(|c| c.job.as_ref()).map(|job| job.items.iter().map(|i| (i.entry.path.clone(), i.entry.size)).collect()).unwrap_or_default();
         (search_names(&files), c.and_then(|c| c.paths.first()).map(|p| p.to_string_lossy().into_owned()))
+        }
     } else {
         (g.recv_names.get(id).cloned().unwrap_or_default(), j.dest.clone())
     };
@@ -699,6 +709,7 @@ fn add_send_job(st: &AppState, id: &str, peer: String, addr: SocketAddr, paths: 
 #[tauri::command]
 fn get_state(st: State<Arc<AppState>>) -> Snapshot {
     let peers_live = st.peers.list();
+    let phones = st.phone.peers();
     let unseen = st.log.unseen_errors.load(Ordering::Relaxed);
     let mut g = st.inner.lock().unwrap();
     let staged = std::mem::take(&mut g.staged);
@@ -706,7 +717,7 @@ fn get_state(st: State<Arc<AppState>>) -> Snapshot {
         .into_iter()
         .map(|p| PeerView { compat: compat_of(p.pv), key: p.id.clone(), id: p.id, name: p.name, os: p.os, addr: p.addr.to_string(), manual: false, ver: p.ver, link: None, last_speed: None, usual_speed: None, last_tested: None })
         .collect();
-    let offline: Vec<history::KnownPeer> = g
+    let mut offline: Vec<history::KnownPeer> = g
         .known
         .iter()
         .filter(|k| k.recent() && !peers.iter().any(|p| p.id == k.id) && !g.cfg.manual_peers.iter().any(|m| m.addr == k.addr))
@@ -726,6 +737,15 @@ fn get_state(st: State<Arc<AppState>>) -> Snapshot {
             let mut v: Vec<f64> = recs.iter().rev().take(5).map(|r| r.upn.max(r.up1)).collect();
             v.sort_by(|a, b| a.partial_cmp(b).unwrap());
             p.usual_speed = Some(v[v.len() / 2]);
+        }
+    }
+    // SID Share 앱을 켠 아이폰도 기기로 보여준다
+    for p in phones {
+        let id = format!("{PHONE}{}", p.device);
+        if p.online {
+            peers.push(PeerView { key: id.clone(), addr: id.clone(), id, name: p.name, os: "ios".into(), manual: false, ver: String::new(), compat: "ok", link: None, last_speed: None, usual_speed: None, last_tested: None });
+        } else if p.registered {
+            offline.push(history::KnownPeer { addr: id.clone(), id, name: p.name, os: "ios".into(), seen: String::new() });
         }
     }
     // 같은 네트워크에 이 PC보다 새 버전을 쓰는 PC가 있으면 업데이트 권유
@@ -776,6 +796,9 @@ fn get_state(st: State<Arc<AppState>>) -> Snapshot {
 #[tauri::command]
 async fn send_paths(app: AppHandle, peer_name: String, peer_addr: String, paths: Vec<String>) -> Result<String, String> {
     let st = app_state(&app);
+    if let Some(device) = peer_addr.strip_prefix(PHONE) {
+        return send_to_phone(&app, &peer_name, device, paths.iter().map(PathBuf::from).collect(), None).await;
+    }
     let addr: SocketAddr = peer_addr.parse().map_err(|_| "받는 기기 주소가 올바르지 않아요".to_string())?;
     let live = st.peers.list().into_iter().find(|p| p.addr == addr);
     let peer_id = live.as_ref().map(|p| p.id.clone());
@@ -817,6 +840,8 @@ async fn send_paths_multi(app: AppHandle, targets: Vec<Target>, paths: Vec<Strin
     }
     let st = app_state(&app);
     let live = st.peers.list();
+    let group = (targets.len() > 1).then(|| uuid::Uuid::new_v4().to_string());
+    let (phones, targets): (Vec<Target>, Vec<Target>) = targets.into_iter().partition(|t| t.addr.starts_with(PHONE));
     let mut parsed = Vec::new();
     for t in &targets {
         let addr: SocketAddr = t.addr.parse().map_err(|_| format!("{}의 주소가 올바르지 않아요", t.name))?;
@@ -831,8 +856,13 @@ async fn send_paths_multi(app: AppHandle, targets: Vec<Target>, paths: Vec<Strin
         let peer_id = t.offline_id.clone().or_else(|| found.map(|p| p.id.clone()));
         parsed.push((t.name.clone(), addr, peer_id, t.offline_id.is_some()));
     }
-    let group = (parsed.len() > 1).then(|| uuid::Uuid::new_v4().to_string());
     let inputs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    for t in &phones {
+        send_to_phone(&app, &t.name, &t.addr[PHONE.len()..], inputs.clone(), group.clone()).await?;
+    }
+    if parsed.is_empty() {
+        return Ok(group.unwrap_or_default());
+    }
     let (base, files) = build_job(&st, "", inputs.clone()).await?;
     let (_, title, warn) = summarize(&files);
     let total: u64 = files.iter().map(|f| f.1).sum();
@@ -877,6 +907,10 @@ fn path_summary(paths: Vec<String>) -> PathSummary {
 #[tauri::command]
 fn pause_job(app: AppHandle, id: String) {
     let st = app_state(&app);
+    if st.phone.pause_out(&id, true) {
+        st.with_job(&id, |j| { j.state = "paused"; j.speed = 0.0; j.message = "일시정지됨".into(); });
+        return;
+    }
     let h = st.inner.lock().unwrap().sends.get_mut(&id).and_then(|c| c.handle.take());
     if let Some(h) = h {
         h.abort();
@@ -888,6 +922,10 @@ fn pause_job(app: AppHandle, id: String) {
 #[tauri::command]
 fn resume_job(app: AppHandle, id: String) {
     let st = app_state(&app);
+    if st.phone.pause_out(&id, false) {
+        st.with_job(&id, |j| { j.state = "connecting"; j.message = "휴대폰에서 받기를 기다리는 중".into(); });
+        return;
+    }
     let live = st.peers.list();
     let offline = {
         let g = st.inner.lock().unwrap();
@@ -957,6 +995,10 @@ fn watch_peers(app: &AppHandle, st: &AppState) {
 #[tauri::command]
 fn forget_peer(app: AppHandle, id: String) {
     let st = app_state(&app);
+    if let Some(device) = id.strip_prefix(PHONE) {
+        st.phone.disconnect(device);
+        return;
+    }
     let mut g = st.inner.lock().unwrap();
     g.known.retain(|k| k.id != id);
     history::save(&st.dir.join("known_peers.json"), &g.known);
@@ -972,6 +1014,7 @@ fn search_history(app: AppHandle, q: String, kind: String) -> history::SearchRes
 #[tauri::command]
 fn remove_job(app: AppHandle, id: String) {
     let st = app_state(&app);
+    st.phone.cancel_out(&id);
     {
         let mut g = st.inner.lock().unwrap();
         if let Some(mut c) = g.sends.remove(&id) {
@@ -1217,6 +1260,9 @@ fn set_name(app: AppHandle, name: String) {
     let st = app_state(&app);
     let cfg = st.edit_cfg(|c| c.name = name.trim().chars().take(40).collect());
     st.phone.set_name(cfg.name.clone());
+    if let Some(port) = st.phone.port() {
+        advertise(&st, port);
+    }
     st.log.info("I-APP-003", format!("PC 이름 변경 · {}", cfg.name));
 }
 
@@ -1642,12 +1688,99 @@ fn handle_phone(app: AppHandle, mut rx: mpsc::UnboundedReceiver<phone::Event>) {
                         }
                     });
                 }
+                phone::Event::OutProgress { id, done } => {
+                    let now = Instant::now();
+                    let inst = last.get(&id).and_then(|(d, t)| {
+                        let dt = now.duration_since(*t).as_secs_f64();
+                        (done > *d && dt > 0.2).then(|| (done - d) as f64 / dt)
+                    });
+                    if inst.is_some() || !last.contains_key(&id) {
+                        last.insert(id.clone(), (done, now));
+                    }
+                    st.with_job(&id, |j| {
+                        j.done = done;
+                        if j.state != "paused" {
+                            j.state = "running";
+                            j.message.clear();
+                            if let Some(i) = inst {
+                                j.speed = ema(j.speed, i);
+                            }
+                        }
+                    });
+                }
+                phone::Event::OutDone { id } => {
+                    last.remove(&id);
+                    let mut what = String::new();
+                    st.with_job(&id, |j| {
+                        j.state = "done";
+                        j.done = j.total;
+                        j.speed = 0.0;
+                        j.message = "휴대폰에 저장됨".into();
+                        what = format!("{} → {}", j.title, j.peer);
+                    });
+                    record(&st, &id);
+                    st.log.info("I-PHONE-006", format!("휴대폰으로 보내기 완료 · {what}"));
+                    notify(&app, "보내기 완료", &what);
+                }
+                phone::Event::OutDeclined { id } => {
+                    last.remove(&id);
+                    let mut what = String::new();
+                    st.with_job(&id, |j| {
+                        j.state = "declined";
+                        j.speed = 0.0;
+                        j.message = "휴대폰에서 받지 않았어요".into();
+                        what = format!("{} → {}", j.title, j.peer);
+                    });
+                    record(&st, &id);
+                    st.log.warn("W-PHONE-003", format!("휴대폰에서 거절됨 · {what}"), "");
+                }
                 phone::Event::Trusted(list) => {
                     st.edit_cfg(|c| c.phone_trusted = list);
+                }
+                phone::Event::Registered(list) => {
+                    st.edit_cfg(|c| c.phone_registered = list);
                 }
             }
         }
     });
+}
+
+/// 아이폰 앱의 기기 목록에 이 PC가 뜨게 한다
+fn advertise(st: &AppState, port: u16) {
+    let (id, name) = {
+        let g = st.inner.lock().unwrap();
+        (g.cfg.id.clone(), g.cfg.name.clone())
+    };
+    if let Err(e) = mdns::advertise(&id, &name, port) {
+        st.log.warn("W-PHONE-002", "아이폰 자동 찾기를 켜지 못함", e);
+    }
+}
+
+/// 기기 목록에서 휴대폰은 주소 자리에 "phone:기기ID"를 쓴다
+const PHONE: &str = "phone:";
+
+/// 휴대폰으로 보내기: 목록에 올려 두면 휴대폰 앱이 가져간다
+async fn send_to_phone(app: &AppHandle, name: &str, device: &str, paths: Vec<PathBuf>, group: Option<String>) -> Result<String, String> {
+    let st = app_state(app);
+    let first = paths.first().map(|p| p.to_string_lossy().into_owned());
+    let items = tokio::task::spawn_blocking(move || sidshare_core::scan::scan(&paths)).await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
+    if items.is_empty() {
+        return Err("보낼 파일이 없어요".into());
+    }
+    let files: Vec<(String, u64)> = items.iter().map(|i| (i.entry.path.clone(), i.entry.size)).collect();
+    let (_, title, warn) = summarize(&files);
+    let total = files.iter().map(|f| f.1).sum();
+    let id = uuid::Uuid::new_v4().to_string();
+    let online = st.phone.peers().iter().any(|p| p.device == device && p.online);
+    let (state, message) = if online { ("connecting", "휴대폰에서 받기를 기다리는 중") } else { ("waiting", "휴대폰에서 SID Share를 켜면 보내요 (이 PC의 SID Share는 켜 두세요)") };
+    st.log.info("I-PHONE-005", format!("휴대폰으로 보내기 · {title} → {name} · {}개 · {}", files.len(), fmt_bytes(total)));
+    {
+        let mut g = st.inner.lock().unwrap();
+        g.recv_names.insert(id.clone(), search_names(&files));
+        g.jobs.push(JobView { id: id.clone(), kind: "send", peer: name.into(), title: title.clone(), files: files.len(), total, done: 0, speed: 0.0, state, message: message.into(), dest: first, warn, group, notified_problem: false });
+    }
+    st.phone.send_out(&id, device, title, items.into_iter().map(|i| phone::OutFile { path: i.abs, name: i.entry.path, size: i.entry.size }).collect());
+    Ok(id)
 }
 
 #[tauri::command]
@@ -1655,7 +1788,10 @@ async fn phone_open(app: AppHandle) -> Result<(), String> {
     let st = app_state(&app);
     let r = st.phone.open().await;
     match &r {
-        Ok(port) => st.log.info("I-PHONE-000", format!("휴대폰 연결 열기 · 포트 {port}")),
+        Ok(port) => {
+            st.log.info("I-PHONE-000", format!("휴대폰 연결 열기 · 포트 {port}"));
+            advertise(&st, *port);
+        }
         Err(e) => st.log.err("E-PHONE-001", "휴대폰 연결 서버를 열지 못함", e.clone()),
     }
     r.map(|_| ())
@@ -1676,6 +1812,11 @@ fn phone_decide(app: AppHandle, id: String, allow: bool) {
 #[tauri::command]
 fn phone_disconnect(app: AppHandle, id: String) {
     app_state(&app).phone.disconnect(&id);
+}
+
+#[tauri::command]
+fn phone_forget_web(app: AppHandle) {
+    app_state(&app).phone.forget_web();
 }
 
 #[tauri::command]
@@ -1793,7 +1934,7 @@ fn main() {
             };
 
             let phone_root = cfg.phone_dir.clone().map(PathBuf::from).unwrap_or_else(|| default_phone_dir(&handle));
-            let (phone_hub, phone_rx) = phone::Hub::new(cfg.name.clone(), phone_root, cfg.phone_ask, cfg.phone_trusted.clone());
+            let (phone_hub, phone_rx) = phone::Hub::new(cfg.id.clone(), cfg.name.clone(), phone_root, cfg.phone_ask, cfg.phone_trusted.clone(), cfg.phone_registered.clone());
             let state = Arc::new(AppState {
                 phone: phone_hub,
                 cache: Mutex::new(SlowCache::default()),
@@ -1822,6 +1963,11 @@ fn main() {
             state.save_cfg(&cfg);
             app.manage(state.clone());
             handle_phone(handle.clone(), phone_rx);
+            // 아이폰 앱이 이 PC를 바로 찾을 수 있게 켜 둔다
+            let h = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = phone_open(h).await;
+            });
             let start_args: Vec<String> = std::env::args().collect();
             if let Err(e) = apply_autostart(&handle, cfg.autostart) {
                 state.log.warn("W-APP-004", format!("자동 실행 설정 실패 · {e}"), "");
@@ -2041,7 +2187,7 @@ fn main() {
             get_state, forget_peer, search_history, send_paths, send_paths_multi, path_summary, pause_job, resume_job, remove_job, respond, reveal, set_name, add_manual_peer, remove_manual_peer, free_space,
             get_logs, open_log_dir, export_logs, send_logs,
             net_check, fix_firewall, set_iface, probe, restart_app,
-            set_autostart, check_update, install_update, phone_open, phone_new_code, phone_decide, phone_disconnect, phone_add_shared, phone_remove_shared, phone_set_dir, phone_set_ask, open_releases, speed_test, set_update_mode, open_installer, open_all_releases
+            set_autostart, check_update, install_update, phone_open, phone_new_code, phone_decide, phone_disconnect, phone_forget_web, phone_add_shared, phone_remove_shared, phone_set_dir, phone_set_ask, open_releases, speed_test, set_update_mode, open_installer, open_all_releases
         ])
         .run(tauri::generate_context!())
         .expect("SID Share 실행 실패");

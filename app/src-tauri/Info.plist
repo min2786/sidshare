@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>같은 네트워크의 PC와 아이폰을 찾고 파일을 주고받기 위해 필요해요.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_sidshare._tcp</string>
+	</array>
+</dict>
+</plist>
